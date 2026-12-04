@@ -1,5 +1,5 @@
 import { FOVEA, PERIPHERY, PRED_FOVEA, PRED_PERIPHERY } from "@blanktab/interface"
-import { add, conv2d, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
+import { add, conv2d, gatherRows, matmul, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
 import type { Backend, GruParams, Tensor } from "@blanktab/tensor"
 import { ACTION_DIM } from "./encode"
 import { SHIFT_TAPS, createFoveaShift } from "./shift"
@@ -150,9 +150,38 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   const shiftGate = p0([ACTION_DIM, 1])
   const predH = dense(hidden, enc)
   const predA = dense(ACTION_DIM, enc)
+  const LOCAL = typeof process !== "undefined" ? Number(process.env.X_LOCAL ?? 0) : 0
+  const FH = PRED_FOVEA.height, FW = PRED_FOVEA.width
+  const local = LOCAL > 0 ? {
+    c1: conv(3, LOCAL, 3), pos: p0([LOCAL, FH * FW]), z1: { w: p([enc, LOCAL], enc) },
+    c2: conv(LOCAL, LOCAL, 3), z2: { w: p([enc, LOCAL], enc) },
+    out: { w: p0([3, LOCAL]), b: p0([3, 1]) },
+  } : null
   // Residual output layers, zero-initialised (weights and biases): the predictor starts at copy-last.
   const headP = { w: p0([enc, PRED_P]), b: p0([PRED_P]) }
   const headF = { w: p0([enc, PRED_F]), b: p0([PRED_F]) }
+
+  // EXPERIMENT (diag/06b-experiments): X_LOCAL=C adds a local output head for the close-up. Two 3x3 convolutions of C
+  // channels over the close-up as the shift left it, then a 1x1 convolution to a residual (zero-initialised, so a newborn
+  // still predicts copy-last). What the hands did and the state reach it as each layer's per-channel bias (from z); a
+  // learned per-position bias on the first layer lets it tell the centre, where the cursor is, from the rim.
+  // HWC [1,768] <-> CHW [3,16,16] as row gathers.
+  const toChw = new Int32Array(PRED_F), toHwc = new Int32Array(PRED_F)
+  for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) for (let c = 0; c < 3; c++) {
+    const hwc = (y * FW + x) * 3 + c, chw = c * FH * FW + y * FW + x
+    toChw[chw] = hwc
+    toHwc[hwc] = chw
+  }
+  const localTerm = (z: Tensor, shifted: Tensor): Tensor => {
+    const L = local!
+    const img = reshape(gatherRows(reshape(shifted, [PRED_F, 1]), toChw), [3, FH, FW])
+    const b1 = add(reshape(matmul(z, L.z1.w), [LOCAL, 1]), L.c1.b)
+    const a1 = relu(add(conv2d(img, L.c1.w, b1, { kh: 3, kw: 3, stride: 1, pad: 1 }), reshape(L.pos, [LOCAL, FH, FW])))
+    const b2 = add(reshape(matmul(z, L.z2.w), [LOCAL, 1]), L.c2.b)
+    const a2 = relu(conv2d(a1, L.c2.w, b2, { kh: 3, kw: 3, stride: 1, pad: 1 }))
+    const o = add(matmul(L.out.w, reshape(a2, [LOCAL, FH * FW])), L.out.b) // [3, H*W], CHW order
+    return tanh(reshape(gatherRows(reshape(o, [PRED_F, 1]), toHwc), [1, PRED_F]))
+  }
 
   // The fovea-shift operator's constants (caller-owned): freed in dispose, or by createModel if this build fails later.
   const shift = createFoveaShift(backend, { surround: options.foveaSurround === true, gain: options.shiftGain ?? 1 })
@@ -187,9 +216,11 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
       if (options.foveaSurround && !base.surround) throw new Error("model: predict needs base.surround (options.foveaSurround)")
       // Without the option the shift gets no context: its term is then exactly the one from before Plan 06a1.
       const ctx = options.foveaSurround ? { surround: base.surround! } : undefined
+      const shifted = add(base.fovea, shift.term(action, base.fovea, shiftParams, ctx))
+      const fovea = add(shifted, tanh(linear(z, headF.w, headF.b)))
       return {
         periphery: add(base.periphery, tanh(linear(z, headP.w, headP.b))),
-        fovea: add(add(base.fovea, shift.term(action, base.fovea, shiftParams, ctx)), tanh(linear(z, headF.w, headF.b))),
+        fovea: local ? add(fovea, localTerm(z, shifted)) : fovea,
       }
     },
 

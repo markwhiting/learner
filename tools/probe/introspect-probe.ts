@@ -9,7 +9,7 @@ import { composite, createCpuBackend, createRng, noGrad, tensor, type Tensor } f
 import { BUTTON_OPTIONS, KEYS, MOVE_OPTIONS, SCROLL_OPTIONS } from "@blanktab/interface"
 import { createWorld, hashSeed } from "@blanktab/world"
 import { buildHeldOut } from "@blanktab/harness/heldout"
-import { FRESH_EVENTS, buildFreshSet, freshRatio, scoreFresh, type FreshScore } from "@blanktab/harness/fresh"
+import { FRESH_EVENTS, buildFreshSet, createProber, freshEventOf, freshRatio, scoreFresh, type FreshScore } from "@blanktab/harness/fresh"
 import { CAREGIVER_DEFAULTS, createCaregiver } from "@blanktab/harness/caregiver"
 import { writeFileSync } from "node:fs"
 
@@ -30,6 +30,7 @@ const DUMP_PARAMS = args.get("dumpParams") // write the final weights (Model.par
 const BROAD = num("broad", 800)
 const FRESH_EVERY = num("freshEvery", 0) // score the fresh-world set (Plan 06a) every this many steps; 0: never
 const ROOMS = args.get("rooms")?.split(",") as Parameters<typeof createWorld>[0]["rooms"] | undefined
+const TEACHER = num("teacher", 0) // EXPERIMENT: share of 40-step blocks in which a privileged prober (fresh.ts) drives the learner's hands
 const EXT = args.get("ext") // "respond": reward 1 when the action made an element respond
 
 /** A broad held-out set: uniform random actions in a differently seeded world, carried to a random room every 40 steps, so all four rooms are covered. */
@@ -116,6 +117,10 @@ async function main() {
   let win: Row[] = []
   const windows: Record<string, unknown>[] = []
   let carries = 0
+  const teacherRnd = createRng(hashSeed(SEED, "teacher"))
+  const prober = TEACHER > 0 ? createProber(world, teacherRnd) : null
+  let teaching = false
+  let pendingTrace: ReturnType<typeof world.drainTrace> | null = null
   const heldSeries: number[] = []
 
   const broad = BROAD > 0 ? broadSet(SEED, BROAD) : null
@@ -156,7 +161,7 @@ async function main() {
     const hist = (key: "move" | "button" | "scroll" | "key", k: number) => { const c = new Array<number>(k).fill(0); for (const r of win) c[r[key]]!++; return c }
     const st = learner.stats()
     const w = {
-      step, cu: +st.cu.toFixed(1), n, ...broadNow, ...freshNow,
+      step, cu: +st.cu.toFixed(1), n, ...broadNow, ...freshNow, aux: (globalThis as { __X_AUX_LOSS?: number }).__X_AUX_LOSS ?? null,
       heldOut: +mean(heldSeries.splice(0)).toFixed(4), own: +(st.predLoss / st.baselineLoss).toFixed(4),
       meanCopyLast: +mean(cl).toExponential(3), meanCopyLastP: +mean(win.map(r => r.clP)).toExponential(3), meanCopyLastF: +mean(win.map(r => r.clF)).toExponential(3),
       meanReward: +mean(rs).toFixed(4), fracRewardPos: +f(r => r.r > 0).toFixed(3), fracRewardNeg: +f(r => r.r < 0).toFixed(3),
@@ -187,6 +192,11 @@ async function main() {
     const room = world.state().room
     const obs = world.observe()
     info = null
+    if (prober) {
+      if (pendingTrace && prevObs) { const e = freshEventOf(pendingTrace, prevObs, obs); prober.sawEvent(e) }
+      if ((step - 1) % 40 === 0) teaching = teacherRnd() < TEACHER
+      ;(globalThis as { __X_FORCE_ACTION?: Action | null }).__X_FORCE_ACTION = teaching ? prober.next(obs.buttonHeld) : null
+    }
     const action = await learner.step(obs)
     // the transition just learned from: (prevObs, prevAct) -> obs
     if (prevObs && prevAct && prevMeta && info) {
@@ -200,8 +210,10 @@ async function main() {
     const before = world.state()
     world.act(action)
     const ev = world.drainTrace()
+    pendingTrace = ev
     const after = world.state()
     if (EXT === "respond") (globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD = ev.some(e => e.kind === "respond") ? 1 : 0
+    if (EXT === "event") (globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD = ev.some(e => e.kind === "respond" || e.kind === "navigate" || e.kind === "reveal" || e.kind === "widget" || (e.kind === "focus" && e.source === "learner")) ? 1 : 0
     const { dx, dy } = decodeMove(action.move)
     prevMeta = {
       mag: Math.max(Math.abs(dx), Math.abs(dy)), move: action.move, button: action.button, scroll: action.scroll, key: action.key,

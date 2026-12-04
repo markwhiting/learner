@@ -699,11 +699,69 @@ export async function createLearner(opts: {
   }
   owned.length = 0
   const opt = {
-    step: () => { for (const o of opts_) o.step() },
-    zeroGrad: () => { for (const o of opts_) o.zeroGrad() },
+    step: () => { for (const o of opts_) o.step(); auxOpt?.step() },
+    zeroGrad: () => { for (const o of opts_) o.zeroGrad(); auxOpt?.zeroGrad() },
     dispose: () => { for (const o of opts_) o.dispose() },
   }
   const ema = (prev: number, v: number) => (Number.isFinite(prev) ? prev + STATS_ALPHA * (v - prev) : v)
+  // ---- EXPERIMENTS (diag/06b-experiments), read from the environment; none is checkpointed. ----
+  const xenv = (k: string): string | undefined => (typeof process !== "undefined" ? process.env[k] : undefined)
+  // X_AUX=w: "the state says what it sees". A linear decoder reads the frame the core was just given (its prediction
+  // targets, not as a residual) from the core's output; its loss, times w, joins the prediction loss in training.
+  const auxW = Number(xenv("X_AUX") ?? 0)
+  // The wide view is decoded through a fixed random projection to AUX_D numbers (seeded at birth), the close-up whole.
+  const AUX_D = 64
+  const auxParams: Tensor[] = auxW > 0 ? [
+    tensor(new Float32Array(widths.hidden * AUX_D), [widths.hidden, AUX_D], { backend, requiresGrad: true }),
+    tensor(new Float32Array(AUX_D), [1, AUX_D], { backend, requiresGrad: true }),
+    tensor(new Float32Array(widths.hidden * PRED_F), [widths.hidden, PRED_F], { backend, requiresGrad: true }),
+    tensor(new Float32Array(PRED_F).fill(0.5), [1, PRED_F], { backend, requiresGrad: true }),
+  ] : []
+  const auxProj = auxW > 0 ? (() => { const r = createRng((seed ^ 0x51ed270b) >>> 0); return t(Float32Array.from({ length: PRED_P * AUX_D }, () => (r() < 0.5 ? -1 : 1) / Math.sqrt(PRED_P)), [PRED_P, AUX_D]) })() : null
+  const auxOpt = auxW > 0 ? new Adam(auxParams, { lr: 2e-3 }) : null
+  let pureLast: Tensor | null = null
+  let auxLast: Tensor | null = null
+  // X_LP=expected: "more surprising than I expected" (2026-11-17 note, section 7). A small head predicts the log of the
+  // coming prediction loss from the state and the action; the reward is clamp(log loss − expected log loss, −1, 1).
+  const xlp = xenv("X_LP")
+  const expected = xlp === "expected"
+  const EXPECT_EPS = 1e-4, EXPECT_WARMUP = 1000
+  const errParams: Tensor[] = expected ? [
+    tensor(new Float32Array(widths.hidden), [widths.hidden, 1], { backend, requiresGrad: true }),
+    tensor(new Float32Array(ACTION_DIM), [ACTION_DIM, 1], { backend, requiresGrad: true }),
+    tensor(Float32Array.of(-6), [1, 1], { backend, requiresGrad: true }),
+  ] : []
+  const errOpt = expected ? new Adam(errParams, { lr: 0.02 }) : null
+  // X_EXT_WEIGHT: adds a harness-supplied reward for a_{t-1} (set on globalThis by the offline probe from the privileged
+  // trace): a diagnostic of what the policy can learn from any reward, never a design (decision 0029).
+  const extW = Number(xenv("X_EXT_WEIGHT") ?? 0)
+  // X_NOV=w: "I have not seen this lately". A fixed random projection (seeded at birth) of the wide view's prediction
+  // target is the key of each frame; a ring of the last NOV_M keys is the memory. Novelty is the mean squared distance
+  // to the NOV_K nearest keys over its own running mean; the reward w·clamp(novelty − 1, −1, 1) goes to the action that
+  // led to the frame. Host-side arithmetic (about 0.3 MFLOP a step, not billed to CU in this experiment).
+  const novW = Number(xenv("X_NOV") ?? 0)
+  const NOV_D = 64, NOV_M = Number(xenv("X_NOV_M") ?? 2048), NOV_K = 4, NOV_WARMUP = 200
+  const novProj = novW > 0 ? (() => { const r = createRng((seed ^ 0x9e3779b9) >>> 0); return Float32Array.from({ length: NOV_D * PRED_P }, () => (r() < 0.5 ? -1 : 1) / Math.sqrt(PRED_P)) })() : null
+  const novKeys = new Float32Array(novW > 0 ? NOV_M * NOV_D : 0)
+  let novCount = 0, novMean = Number.NaN
+  const novelty = (periphery: Float32Array): number => {
+    const key = new Float32Array(NOV_D)
+    for (let d = 0; d < NOV_D; d++) { let a = 0; const o = d * PRED_P; for (let i = 0; i < PRED_P; i++) a += novProj![o + i]! * periphery[i]!; key[d] = a }
+    const n = Math.min(novCount, NOV_M)
+    const best = new Array<number>(NOV_K).fill(Infinity)
+    for (let m = 0; m < n; m++) {
+      let d2 = 0; const o = m * NOV_D
+      for (let d = 0; d < NOV_D; d++) { const v = key[d]! - novKeys[o + d]!; d2 += v * v }
+      if (d2 < best[NOV_K - 1]!) { let j = NOV_K - 1; while (j > 0 && best[j - 1]! > d2) { best[j] = best[j - 1]!; j-- } best[j] = d2 }
+    }
+    novKeys.set(key, (novCount % NOV_M) * NOV_D)
+    novCount++
+    if (n < NOV_K) return Number.NaN
+    const dk = best.reduce((a, b) => a + b, 0) / NOV_K
+    const scale = novMean
+    novMean = Number.isFinite(novMean) ? novMean + 0.002 * (dk - novMean) : dk
+    return novCount > NOV_WARMUP && scale > 0 ? dk / scale : Number.NaN
+  }
 
   /** Both outputs' MSE against y, weighted by size (the MSE over their concatenation, comparable with copyLastBaseline). */
   const sizeWeightedLoss = (p: TargetTensors, y: TargetTensors) =>
@@ -713,9 +771,18 @@ export async function createLearner(opts: {
    * Size-weighted MSE of predict(core(inputs, hIn), action, base) against y. `base` is the targets of the frame
    * `inputs` came from (residual predictor). Builds a graph unless under noGrad.
    */
-  const predictionLoss = (inputs: InputTensors, hIn: Tensor, action: Tensor, base: TargetTensors, y: TargetTensors) =>
+  const predictionLoss = (inputs: InputTensors, hIn: Tensor, action: Tensor, base: TargetTensors, y: TargetTensors, train = false) =>
     // A composite: if building it fails part-way, everything it made is freed (nothing unreachable is left).
-    composite(() => sizeWeightedLoss(model.predict(model.core(inputs, hIn), action, base), y))
+    composite(() => {
+      const hc = model.core(inputs, hIn)
+      const pure = sizeWeightedLoss(model.predict(hc, action, base), y)
+      if (!(train && auxW > 0)) return pure
+      const wide = noGrad(() => matmul(base.periphery, auxProj!))
+      const aux = add(scale(mse(add(matmul(hc, auxParams[0]!), auxParams[1]!), wide), W_P), scale(mse(add(matmul(hc, auxParams[2]!), auxParams[3]!), base.fovea), W_F))
+      pureLast = pure
+      auxLast = aux
+      return add(pure, scale(aux, auxW))
+    })
 
   /** The acting heads at h as one [1,77] tensor (76 logits then V(h)), no graph: acting reads them once. */
   const actingHeads = (hh: Tensor) => noGrad(() => composite(() => {
@@ -791,7 +858,7 @@ export async function createLearner(opts: {
       const y = { periphery: T(n.periphery, [1, PRED_P]), fovea: T(n.fovea, [1, PRED_F]) }
       const hT = T(tr.hIn, [1, widths.hidden])
       const aT = T(actionOneHot(tr.action), [1, ACTION_DIM])
-      return { loss: () => predictionLoss(inputs, hT, aT, base, y), free }
+      return { loss: () => predictionLoss(inputs, hT, aT, base, y, true), free }
     } catch (e) {
       free()
       throw e
@@ -989,6 +1056,9 @@ export async function createLearner(opts: {
    */
   function teardown(): void {
     closeFrozen?.()
+    auxOpt?.dispose(); errOpt?.dispose()
+    for (const x of [...auxParams, ...errParams]) { x.grad?.dispose(); x.dispose() }
+    auxProj?.dispose()
     if (last) disposeLast(last)
     last = null
     selL.dispose()
@@ -1015,6 +1085,7 @@ export async function createLearner(opts: {
       stats.steps++
 
       let info: UpdateInfo | null = null
+      let surprise = Number.NaN
       let aT: Tensor | null = null
       /** L_after's tensor (step 2), when L_before was finite: read together with the acting heads. */
       let after: Tensor | null = null
@@ -1030,8 +1101,22 @@ export async function createLearner(opts: {
         let lb = Number.NaN
         let lossBefore: Tensor | null = null
         try {
-          lossBefore = predictionLoss(prev.inputs, hPrev2, a1, prev.targetTensors, yT)
-          lb = await scalar(lossBefore)
+          lossBefore = predictionLoss(prev.inputs, hPrev2, a1, prev.targetTensors, yT, true)
+          lb = await scalar(auxW > 0 ? pureLast! : lossBefore)
+          if (auxW > 0) (globalThis as { __X_AUX_LOSS?: number }).__X_AUX_LOSS = await scalar(auxLast!)
+          if (expected && errOpt && Number.isFinite(lb)) {
+            const target = Math.log(lb + EXPECT_EPS)
+            const pred = add(add(matmul(h, errParams[0]!), matmul(a1, errParams[1]!)), errParams[2]!)
+            const le = sum(square(addScalar(pred, -target)))
+            try {
+              surprise = target - (await scalar(pred))
+              backward(le)
+              errOpt.step()
+            } finally {
+              errOpt.zeroGrad()
+              disposeGraph(le, [])
+            }
+          }
           if (Number.isFinite(lb)) {
             stats.lastLoss = lb
             backward(lossBefore)
@@ -1062,7 +1147,13 @@ export async function createLearner(opts: {
           if (Number.isFinite(la)) {
             info.lossAfter = la
             // Scaled by the EMA from before this loss is folded in; the very first update has no scale yet (r = 0).
-            info.reward = curiosityReward(info.lossBefore, la, stats.predLoss)
+            info.reward = expected
+              ? (stats.steps > EXPECT_WARMUP && Number.isFinite(surprise) ? Math.min(1, Math.max(-1, surprise)) : 0)
+              : xlp === "none" ? 0 : curiosityReward(info.lossBefore, la, stats.predLoss)
+            if (novW > 0) {
+              const nv = novelty(y.periphery)
+              if (Number.isFinite(nv)) info.reward += novW * Math.min(1, Math.max(-1, nv - 1))
+            }
           }
           stats.predLoss = ema(stats.predLoss, info.lossBefore)
         }
@@ -1071,11 +1162,14 @@ export async function createLearner(opts: {
       }
       const logits = headsOut.subarray(0, ACTION_DIM)
       const valueNext = headsOut[ACTION_DIM]!
-      const action = sampleAction(logits, settings.exploreEpsilon, rng)
+      const sampled = sampleAction(logits, settings.exploreEpsilon, rng)
+      // EXPERIMENT (diag/06b-experiments): a harness-forced action (a scripted explorer; a data-ceiling diagnostic only).
+      const action = (globalThis as { __X_FORCE_ACTION?: Action | null }).__X_FORCE_ACTION ?? sampled
 
       // 4. Actor-critic on a_{t-1}, only when the curiosity reward was measured.
       if (last && info && Number.isFinite(info.lossAfter)) {
-        const target = settings.curiosityWeight * info.reward + settings.gamma * valueNext
+        const ext = extW ? extW * Number((globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD ?? 0) : 0
+        const target = settings.curiosityWeight * info.reward + ext + settings.gamma * valueNext
         const { loss, adv } = actorCriticLoss(h, last.action, target)
         try {
           const [lac, advantage] = (await readAll([loss, adv])).map((v) => v[0]!) as [number, number]

@@ -1,8 +1,8 @@
 # 0032 — Plan 06b calls: no interest signal is landed; the predictor and the policy's credit come first
 
 - **Date:** 2026-12-05
-- **Status:** proposed
-- **Decided by:** agent proposal awaiting confirmation (agent's calls, not yet confirmed). The instruction to start the interest-signal work is the user's (2026-12-05: "go ahead." to the agent's recommendation to start Plan 06b with Q36 in scope).
+- **Status:** accepted (2026-12-05, user; see 0033)
+- **Decided by:** agent proposal. The user confirmed it on 2026-12-05 from a plain-words summary in a question block (the summary and the answers are quoted in 0033). The details below were written by an agent and were confirmed as summarised, not line by line. The instruction to start the interest-signal work is the user's (2026-12-05: "go ahead." to the agent's recommendation to start Plan 06b with Q36 in scope).
 - **Resolves:** the choices of `docs/plans/2026-12-05-06b-interest-signals.md`; parts of Q31, Q35 and Q36
 
 ## Context

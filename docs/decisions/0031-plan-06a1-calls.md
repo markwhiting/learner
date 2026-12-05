@@ -1,8 +1,8 @@
 # 0031 — Plan 06a1 calls: two optional predictor mechanisms (the close-up's surround, a shift gain); a wide-view shift is not landed
 
 - **Date:** 2026-11-19
-- **Status:** proposed
-- **Decided by:** agent proposal awaiting confirmation (agent's calls, not yet confirmed). The instruction to make the predictor's fixes is the user's (2026-11-19: "make the fixes", "keep moving forward"), after 0029.
+- **Status:** accepted (2026-12-05, user; see 0033)
+- **Decided by:** agent proposal. The user confirmed it on 2026-12-05 from a plain-words summary in a question block (the summary and the answers are quoted in 0033). The details below were written by an agent and were confirmed as summarised, not line by line. The instruction to make the predictor's fixes is the user's (2026-11-19: "make the fixes", "keep moving forward"), after 0029.
 - **Resolves:** the implementation choices of `docs/plans/2026-11-19-06a1-what-the-predictor-can-learn.md`; part of Q35
 
 ## Context

@@ -1,8 +1,8 @@
 # 0030 — Plan 06a calls: an optional whole-life reservoir, and the fresh-world test v1
 
 - **Date:** 2026-11-17
-- **Status:** proposed
-- **Decided by:** agent proposal awaiting confirmation (agent's calls, not yet confirmed). The direction is the user's (0029).
+- **Status:** accepted (2026-12-05, user; see 0033)
+- **Decided by:** agent proposal. The user confirmed it on 2026-12-05 from a plain-words summary in a question block (the summary and the answers are quoted in 0033). The details below were written by an agent and were confirmed as summarised, not line by line. The direction is the user's (0029).
 - **Resolves:** the implementation choices of `docs/plans/2026-11-17-06a-predictor-and-fresh-world-test.md`; gives Q31 its yardstick and Q33 its raw measurement
 
 ## Context

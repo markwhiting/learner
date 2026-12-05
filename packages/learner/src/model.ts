@@ -157,6 +157,12 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
     c2: conv(LOCAL, LOCAL, 3), z2: { w: p([enc, LOCAL], enc) },
     out: { w: p0([3, LOCAL]), b: p0([3, 1]) },
   } : null
+  // EXPERIMENT (diag/06b1-experiments): X_LOCAL_CENTRE=1 also gives the local head the colour under the cursor (the
+  // close-up cell just up-left of the arrow's tip, after the shift) as part of the first layer's per-channel bias, so
+  // a unit can compare each cell with what the cursor is on.
+  const CENTRE = local !== null && typeof process !== "undefined" && Number(process.env.X_LOCAL_CENTRE ?? 0) > 0
+  const centreW = CENTRE ? p([3, LOCAL], 3) : null
+  const centreIdx = Int32Array.from([0, 1, 2], k => ((FH / 2 - 1) * FW + (FW / 2 - 1)) * 3 + k)
   // Residual output layers, zero-initialised (weights and biases): the predictor starts at copy-last.
   const headP = { w: p0([enc, PRED_P]), b: p0([PRED_P]) }
   const headF = { w: p0([enc, PRED_F]), b: p0([PRED_F]) }
@@ -175,7 +181,8 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   const localTerm = (z: Tensor, shifted: Tensor): Tensor => {
     const L = local!
     const img = reshape(gatherRows(reshape(shifted, [PRED_F, 1]), toChw), [3, FH, FW])
-    const b1 = add(reshape(matmul(z, L.z1.w), [LOCAL, 1]), L.c1.b)
+    const b1z = add(reshape(matmul(z, L.z1.w), [LOCAL, 1]), L.c1.b)
+    const b1 = centreW ? add(b1z, reshape(matmul(reshape(gatherRows(reshape(shifted, [PRED_F, 1]), centreIdx), [1, 3]), centreW), [LOCAL, 1])) : b1z
     const a1 = relu(add(conv2d(img, L.c1.w, b1, { kh: 3, kw: 3, stride: 1, pad: 1 }), reshape(L.pos, [LOCAL, FH, FW])))
     const b2 = add(reshape(matmul(z, L.z2.w), [LOCAL, 1]), L.c2.b)
     const a2 = relu(conv2d(a1, L.c2.w, b2, { kh: 3, kw: 3, stride: 1, pad: 1 }))

@@ -95,6 +95,7 @@ const spearman = (x: number[], y: number[]) => corr(ranks(x), ranks(y))
 const entropy = (counts: number[]) => { const t = counts.reduce((a, b) => a + b, 0); return t ? -counts.reduce((s, c) => (c ? s + (c / t) * Math.log(c / t) : s), 0) : NaN }
 
 interface Row {
+  overBefore: boolean; forced: boolean
   r: number; lb: number; la: number; adv: number; cl: number; clP: number; clF: number
   mag: number; move: number; button: number; scroll: number; key: number; moved: boolean; sameMove: boolean
   respond: boolean; focus: boolean; navigate: boolean; scrolled: boolean; reveal: boolean; widget: boolean
@@ -156,6 +157,7 @@ async function main() {
   const flush = (step: number) => {
     const n = win.length; if (!n) return
     const f = (p: (r: Row) => boolean) => win.filter(p).length / n
+    const cond = (p: (r: Row) => boolean, q: (r: Row) => boolean) => { const xs = win.filter(p); return xs.length ? +(xs.filter(q).length / xs.length).toFixed(3) : null }
     const mr = (p: (r: Row) => boolean) => { const xs = win.filter(p).map(r => r.r); return xs.length ? +mean(xs).toFixed(4) : null }
     const rs = win.map(r => r.r), cl = win.map(r => r.cl), lb = win.map(r => r.lb)
     const hist = (key: "move" | "button" | "scroll" | "key", k: number) => { const c = new Array<number>(k).fill(0); for (const r of win) c[r[key]]!++; return c }
@@ -175,6 +177,8 @@ async function main() {
       fracMag: [0, 1, 4, 16].map(m => +f(r => r.mag === m).toFixed(3)),
       fracTaskbar: +f(r => r.taskbar).toFixed(3), fracEdge: +f(r => r.edge).toFixed(3), fracOverInteractive: +f(r => r.overInteractive).toFixed(3),
       fracSameMove: +f(r => r.sameMove).toFixed(3),
+      // of the learner's own actions: how often it presses when the cursor is on a thing that can respond, and when it is not
+      pressOver: cond(r => !r.forced && r.overBefore, r => r.button === 1), pressOff: cond(r => !r.forced && !r.overBefore, r => r.button === 1), nOver: win.filter(r => !r.forced && r.overBefore).length,
       per1k: { respond: +(1000 * f(r => r.respond)).toFixed(1), focus: +(1000 * f(r => r.focus)).toFixed(1), navigate: +(1000 * f(r => r.navigate)).toFixed(1), scrolled: +(1000 * f(r => r.scrolled)).toFixed(1), reveal: +(1000 * f(r => r.reveal)).toFixed(1), widget: +(1000 * f(r => r.widget)).toFixed(1), press: +(1000 * f(r => r.button === 1)).toFixed(1), scrollAct: +(1000 * f(r => r.scroll !== 0)).toFixed(1) },
       entropy: { move: +entropy(hist("move", 25)).toFixed(3), button: +entropy(hist("button", 3)).toFixed(3), scroll: +entropy(hist("scroll", 3)).toFixed(3), key: +entropy(hist("key", 45)).toFixed(3) },
       maxEntropy: { move: +Math.log(25).toFixed(3), button: +Math.log(3).toFixed(3), scroll: +Math.log(3).toFixed(3), key: +Math.log(45).toFixed(3) },
@@ -214,8 +218,15 @@ async function main() {
     const after = world.state()
     if (EXT === "respond") (globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD = ev.some(e => e.kind === "respond") ? 1 : 0
     if (EXT === "event") (globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD = ev.some(e => e.kind === "respond" || e.kind === "navigate" || e.kind === "reveal" || e.kind === "widget" || (e.kind === "focus" && e.source === "learner")) ? 1 : 0
+    // EXPERIMENT (06b2): privileged diagnostic rewards that take the two-step habit apart. "over": the cursor ends on a
+    // thing that can respond (the approach alone); "shaped": a response pays 1 and ending on such a thing 0.2.
+    const overAfter = !!after.hovered?.interactive && !String(after.hovered?.id).startsWith("taskbar:")
+    const overBefore = !!before.hovered?.interactive && !String(before.hovered?.id).startsWith("taskbar:")
+    if (EXT === "over") (globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD = overAfter ? 1 : 0
+    if (EXT === "shaped") (globalThis as { __X_EXT_REWARD?: number }).__X_EXT_REWARD = (ev.some(e => e.kind === "respond") ? 1 : 0) + (overAfter ? 0.2 : 0)
     const { dx, dy } = decodeMove(action.move)
     prevMeta = {
+      overBefore, forced: !!(globalThis as { __X_FORCE_ACTION?: Action | null }).__X_FORCE_ACTION,
       mag: Math.max(Math.abs(dx), Math.abs(dy)), move: action.move, button: action.button, scroll: action.scroll, key: action.key,
       moved: after.cursor.x !== before.cursor.x || after.cursor.y !== before.cursor.y, sameMove: action.move === prevPrevMove && action.move !== 0,
       respond: ev.some(e => e.kind === "respond"), focus: ev.some(e => e.kind === "focus" && e.source === "learner"),

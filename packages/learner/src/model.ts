@@ -1,5 +1,5 @@
 import { FOVEA, PERIPHERY, PRED_FOVEA, PRED_PERIPHERY } from "@blanktab/interface"
-import { add, conv2d, gatherRows, matmul, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
+import { add, conv2d, gatherRows, matmul, scale, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
 import type { Backend, GruParams, Tensor } from "@blanktab/tensor"
 import { ACTION_DIM } from "./encode"
 import { SHIFT_TAPS, createFoveaShift } from "./shift"
@@ -41,6 +41,8 @@ export interface Model {
   readonly params: readonly Tensor[]
   /** The predictor's zero-initialised residual output layers (headP w/b, headF w/b): the last four of `params`. */
   readonly outputParams: readonly Tensor[]
+  /** EXPERIMENT (06b1): extra parameters trained at the output layers' rate. */
+  readonly xSlowParams?: readonly Tensor[]
   /**
    * Every parameter that starts at zero and expresses deviation from copy-last: the shift gate, then outputParams.
    * The learner's residualDecay pulls these back toward zero.
@@ -161,7 +163,13 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   // close-up cell just up-left of the arrow's tip, after the shift) as part of the first layer's per-channel bias, so
   // a unit can compare each cell with what the cursor is on.
   const CENTRE = local !== null && typeof process !== "undefined" && Number(process.env.X_LOCAL_CENTRE ?? 0) > 0
-  const centreW = CENTRE ? p([3, LOCAL], 3) : null
+  // EXPERIMENT (06b1 round 3, stability): X_LOCAL_CENTRE_INIT0 starts those weights at zero; X_LOCAL_SLOW=out|all trains
+  // the local head's last layer, or all of it, at the output layers' slower rate; X_LOCAL_ZSCALE=c feeds it c*z.
+  const xenv = (k: string): string => (typeof process !== "undefined" ? process.env[k] ?? "" : "")
+  const centreW = CENTRE ? (xenv("X_LOCAL_CENTRE_INIT0") ? p0([3, LOCAL]) : p([3, LOCAL], 3)) : null
+  const ZSCALE = xenv("X_LOCAL_ZSCALE") ? Number(xenv("X_LOCAL_ZSCALE")) : 1
+  const localSlow: Tensor[] = !local ? [] : xenv("X_LOCAL_SLOW") === "out" ? [local.out.w, local.out.b]
+    : xenv("X_LOCAL_SLOW") === "all" ? [local.c1.w, local.c1.b, local.pos, local.z1.w, local.c2.w, local.c2.b, local.z2.w, local.out.w, local.out.b, ...(centreW ? [centreW] : [])] : []
   const centreIdx = Int32Array.from([0, 1, 2], k => ((FH / 2 - 1) * FW + (FW / 2 - 1)) * 3 + k)
   // Residual output layers, zero-initialised (weights and biases): the predictor starts at copy-last.
   const headP = { w: p0([enc, PRED_P]), b: p0([PRED_P]) }
@@ -178,8 +186,9 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
     toChw[chw] = hwc
     toHwc[hwc] = chw
   }
-  const localTerm = (z: Tensor, shifted: Tensor): Tensor => {
+  const localTerm = (z0: Tensor, shifted: Tensor): Tensor => {
     const L = local!
+    const z = ZSCALE === 1 ? z0 : scale(z0, ZSCALE)
     const img = reshape(gatherRows(reshape(shifted, [PRED_F, 1]), toChw), [3, FH, FW])
     const b1z = add(reshape(matmul(z, L.z1.w), [LOCAL, 1]), L.c1.b)
     const b1 = centreW ? add(b1z, reshape(matmul(reshape(gatherRows(reshape(shifted, [PRED_F, 1]), centreIdx), [1, 3]), centreW), [LOCAL, 1])) : b1z
@@ -197,6 +206,7 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   return {
     params,
     outputParams: [headP.w, headP.b, headF.w, headF.b],
+    xSlowParams: localSlow,
     residualParams: [shiftGate, headP.w, headP.b, headF.w, headF.b],
     paramCount: params.reduce((a, t) => a + t.size, 0),
     widths,

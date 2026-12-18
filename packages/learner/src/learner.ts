@@ -662,10 +662,11 @@ export async function createLearner(opts: {
   let selV: Tensor
   try {
     // residualDecay acts on Model.residualParams only: the shift gate (main optimizer) and the output layers.
-    const main = model.params.filter((p) => !outputSet.has(p))
+    const xSlow = new Set(model.xSlowParams ?? [])
+    const main = model.params.filter((p) => !outputSet.has(p) && !xSlow.has(p))
     const decay = { weightDecay: settings.residualDecay }
     opts_.push(own(new Adam(main, { lr: settings.lr, ...decay, decayed: model.residualParams.filter((p) => !outputSet.has(p)) })))
-    opts_.push(own(new Adam([...model.outputParams], { lr: settings.lr * settings.headLrScale, ...decay })))
+    opts_.push(own(new Adam([...model.outputParams, ...xSlow], { lr: settings.lr * settings.headLrScale, ...decay })))
     const selLogits = new Float32Array(ACTION_DIM * (ACTION_DIM + 1))
     for (let k = 0; k < ACTION_DIM; k++) selLogits[k * (ACTION_DIM + 1) + k] = 1
     const selValue = new Float32Array(ACTION_DIM + 1)

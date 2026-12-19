@@ -18,6 +18,8 @@ The user confirmed working first on the predictor learning what a click does, th
 3. **Work moves to the policy's two-step habit** (the second step of 0032), using a privileged reward as a diagnostic only.
 4. **"Carries over badly" is counted, not averaged away.** A life whose probe part is above 0.5 is reported as a failure and left out of ranges, with the count shown beside them.
 
+**Correction before confirmation (2026-12-19):** call 1 gave the failures as a reason. Later long lives show the landed predictor fails at a rate these counts cannot tell from the local head's (3 of 36 against 3 of 20; see the note's correction). Call 1 stands on the other grounds: the gain is modest, comes only in lives four times the usual length, and needs an explorer that already clicks. The carry-over failure is a property of long lives in general and is recorded under Q35.
+
 ## Alternatives considered
 
 - **Land the head as an optional gene, off at the centre.** Bit-identical when off, so harmless to current lives; rejected because the search would be handed a setting that fails one life in seven for a reason nobody can state.

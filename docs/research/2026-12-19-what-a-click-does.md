@@ -72,6 +72,10 @@ Not established: why the local head makes the bad case more likely. Twenty long 
 
 The rig reaches 0.30 with the action handed to the head directly and data from four lives. A real life reaches about 0.55 in four times the usual length. The differences are that a life's head reads the action through the shared state layer, sees each click once in a stream dominated by moves, and shares its trunk with a wide-view head that does not generalise. The first plan to take up the wide view (Q35) should measure whether fixing it removes the failures here.
 
+## Correction (2026-12-19, later the same day)
+
+Sections 4 and 5 and point 4 of the summary read as if the local head caused the lives that carry over badly. Plan 06b2's long lives show the landed predictor does it too: of 32 further lives of 100,000 steps with the landed predictor (a random explorer or a policy paid a diagnostic reward), three end with a probe part above 0.5 (0.53, 0.56, 0.59; random part 0.94–0.98), one of them with no reward at all. With the four scripted lives above that is 3 of 36 against 3 of 20 for the local head, which these counts cannot tell apart. What stands: the failure exists in long lives, it is a failure to carry over and not a blow-up, and it is not the test's starting state. What does not stand: that the local head makes it more likely. The reasons not to land the head are then its modest, late gain and its need for an explorer that already clicks.
+
 ## Compute
 
 83 lives: 16 of 25,000 steps, 11 of 25,000, 32 of 12,500, 8 of 100,000 and 16 of 87,500, on one Mac at low priority, plus the offline rigs. The local head with 16 channels adds about 12% to a life's compute (Plan 06b §4).

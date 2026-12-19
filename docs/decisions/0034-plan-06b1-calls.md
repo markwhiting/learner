@@ -1,7 +1,7 @@
 # 0034 — Plan 06b1 calls: the local output head is not landed; the policy's two-step habit is next
 
 - **Date:** 2026-12-19
-- **Status:** proposed (agent's calls, not yet confirmed)
+- **Status:** accepted in part (2026-12-20, user: call 1, as summarised in 0036); the other calls remain the agent's
 - **Decided by:** agent proposal, under the user's standing instruction to keep moving and label design calls. The order of work it follows is the user's (0032 as confirmed in 0033).
 - **Resolves:** the choices of `docs/plans/2026-12-19-06b1-what-a-click-does.md`; part of Q35
 

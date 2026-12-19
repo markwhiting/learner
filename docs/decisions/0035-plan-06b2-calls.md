@@ -1,7 +1,7 @@
 # 0035 — Plan 06b2 calls: no signal is landed at the longer length either; what limits them is the predictor and the state
 
 - **Date:** 2026-12-19
-- **Status:** proposed (agent's calls, not yet confirmed)
+- **Status:** accepted in part (2026-12-20, user: call 3, as summarised in 0036); the other calls remain the agent's
 - **Decided by:** agent proposal, under the user's standing instruction to keep moving and label design calls. The order of work it completes is the user's (0033).
 - **Resolves:** the choices of `docs/plans/2026-12-19-06b2-the-policys-habit.md`; parts of Q31 and Q36
 

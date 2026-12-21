@@ -90,9 +90,12 @@ const PERIPHERY_PX = WORLD.width / PERIPHERY.width
  * cursor, and the periphery is the whole WORLD scaled down. Integer arithmetic on the cursor's pixel, so it is the
  * same on every platform.
  */
+/** EXPERIMENT (06c1, X_OVERLAY=1): the surround array also carries, after its own cells, the close-up's region as the wide view shows it ("under", PRED_FOVEA cells). */
+export const X_OVERLAY = typeof process !== "undefined" && Number(process.env.X_OVERLAY ?? 0) > 0
+export const SURROUND_CELLS = SURROUND.width * SURROUND.height * SURROUND.channels
 export function foveaSurround(o: Observation, fovea: Float32Array): Float32Array {
   const { width: SW, height: SH, channels: C } = SURROUND
-  const out = new Float32Array(SW * SH * C)
+  const out = new Float32Array(SW * SH * C + (X_OVERLAY ? fovea.length : 0))
   const cx = Math.round(unit(o.cursor.x) * WORLD.width), cy = Math.round(unit(o.cursor.y) * WORLD.height)
   // World pixel of the surround's top-left corner: the fovea's corner, less the margin.
   const x0 = cx - FOVEA.width / 2 - SURROUND_MARGIN * CELL_PX, y0 = cy - FOVEA.height / 2 - SURROUND_MARGIN * CELL_PX
@@ -102,6 +105,13 @@ export function foveaSurround(o: Observation, fovea: Float32Array): Float32Array
       const u = i - SURROUND_MARGIN, v = j - SURROUND_MARGIN
       if (u >= 0 && u < PRED_FOVEA.height && v >= 0 && v < PRED_FOVEA.width) {
         for (let c = 0; c < C; c++) out[at + c] = fovea[(u * PRED_FOVEA.width + v) * C + c]!
+        if (X_OVERLAY) {
+          const wx = x0 + j * CELL_PX + CELL_PX / 2, wy = y0 + i * CELL_PX + CELL_PX / 2
+          if (!(wx < 0 || wx >= WORLD.width || wy < 0 || wy >= WORLD.height)) {
+            const from = (Math.floor(wy / PERIPHERY_PX) * PERIPHERY.width + Math.floor(wx / PERIPHERY_PX)) * PERIPHERY.channels
+            for (let c = 0; c < C; c++) out[SW * SH * C + (u * PRED_FOVEA.width + v) * C + c] = o.periphery[from + c]! / 255
+          }
+        }
         continue
       }
       // The cell covers CELL_PX world pixels from (x0 + j·CELL_PX, y0 + i·CELL_PX): its centre picks the periphery cell.

@@ -1,7 +1,7 @@
 import { FOVEA, PERIPHERY, PRED_FOVEA, PRED_PERIPHERY } from "@blanktab/interface"
-import { add, conv2d, gatherRows, matmul, scale, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
+import { add, conv2d, gatherRows, matmul, mul, scale, sigmoid, sub, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
 import type { Backend, GruParams, Tensor } from "@blanktab/tensor"
-import { ACTION_DIM } from "./encode"
+import { ACTION_DIM, SURROUND, SURROUND_CELLS, SURROUND_MARGIN, X_OVERLAY } from "./encode"
 import { SHIFT_TAPS, createFoveaShift } from "./shift"
 
 export { SHIFT_TAPS }
@@ -171,6 +171,14 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   const localSlow: Tensor[] = !local ? [] : xenv("X_LOCAL_SLOW") === "out" ? [local.out.w, local.out.b]
     : xenv("X_LOCAL_SLOW") === "all" ? [local.c1.w, local.c1.b, local.pos, local.z1.w, local.c2.w, local.c2.b, local.z2.w, local.out.w, local.out.b, ...(centreW ? [centreW] : [])] : []
   const centreIdx = Int32Array.from([0, 1, 2], k => ((FH / 2 - 1) * FW + (FW / 2 - 1)) * 3 + k)
+  // EXPERIMENT (06c1, X_OVERLAY=1): a learned mask over the close-up's cells for what stays put when the view shifts
+  // (the cursor's arrow sits at the same place in every close-up). Where the mask is on, the shift's source takes the
+  // wide view's content instead of the close-up's (so the arrow is not dragged along), and the prediction keeps the
+  // close-up's own cell (so the arrow stays). The mask starts near zero (sigmoid(-4)): the predictor starts at the shift.
+  const overlayM = X_OVERLAY ? (() => { const t = tensor(saved([FH * FW, 1]) ?? new Float32Array(FH * FW).fill(-4), [FH * FW, 1], { requiresGrad: true, backend }); params.push(t); return t })() : null
+  const cellOf = Int32Array.from({ length: PRED_F }, (_, i) => Math.floor(i / 3))
+  const idxMain = Int32Array.from({ length: SURROUND_CELLS }, (_, i) => i)
+  const idxUnder = Int32Array.from({ length: PRED_F }, (_, i) => SURROUND_CELLS + i)
   // Residual output layers, zero-initialised (weights and biases): the predictor starts at copy-last.
   const headP = { w: p0([enc, PRED_P]), b: p0([PRED_P]) }
   const headF = { w: p0([enc, PRED_F]), b: p0([PRED_F]) }
@@ -233,7 +241,17 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
       if (options.foveaSurround && !base.surround) throw new Error("model: predict needs base.surround (options.foveaSurround)")
       // Without the option the shift gets no context: its term is then exactly the one from before Plan 06a1.
       const ctx = options.foveaSurround ? { surround: base.surround! } : undefined
-      const shifted = add(base.fovea, shift.term(action, base.fovea, shiftParams, ctx))
+      let shifted: Tensor
+      if (overlayM) {
+        const sAll = reshape(base.surround!, [SURROUND_CELLS + PRED_F, 1])
+        const sur = reshape(gatherRows(sAll, idxMain), [1, SURROUND_CELLS]), under = reshape(gatherRows(sAll, idxUnder), [1, PRED_F])
+        const M = reshape(gatherRows(sigmoid(overlayM), cellOf), [1, PRED_F])
+        const src = add(base.fovea, mul(M, sub(under, base.fovea)))
+        // The shift is linear in its source: translating the surround with src in its middle is translating the surround
+        // as it is, plus translating (src - base) with zero fill.
+        const moved = add(src, add(shift.term(action, base.fovea, shiftParams, { surround: sur }), shift.term(action, sub(src, base.fovea), shiftParams)))
+        shifted = add(moved, mul(M, sub(base.fovea, moved)))
+      } else shifted = add(base.fovea, shift.term(action, base.fovea, shiftParams, ctx))
       const fovea = add(shifted, tanh(linear(z, headF.w, headF.b)))
       return {
         periphery: add(base.periphery, tanh(linear(z, headP.w, headP.b))),

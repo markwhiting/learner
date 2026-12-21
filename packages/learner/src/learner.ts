@@ -5,7 +5,7 @@ import {
   neg, noGrad, reshape, scale, settleAll, square, sum, tensor,
 } from "@blanktab/tensor"
 import type { AdamState, Backend, Tensor } from "@blanktab/tensor"
-import { ACTION_DIM, SURROUND, actionOneHot, copyLastBaseline, obsToInputs, targetsFromObs } from "./encode"
+import { ACTION_DIM, SURROUND, X_OVERLAY, actionOneHot, copyLastBaseline, obsToInputs, targetsFromObs } from "./encode"
 import type { Inputs, Targets } from "./encode"
 import { createModel } from "./model"
 import type { Widths } from "./model"
@@ -518,7 +518,7 @@ interface InputTensors { periphery: Tensor; fovea: Tensor; proprio: Tensor }
 
 /** A frame's targets on the device; `surround` (the fovea's, with settings.foveaSurround) only serves it as a base. */
 interface TargetTensors { periphery: Tensor; fovea: Tensor; surround?: Tensor }
-const SURROUND_LEN = SURROUND.width * SURROUND.height * SURROUND.channels
+const SURROUND_LEN = SURROUND.width * SURROUND.height * SURROUND.channels + (X_OVERLAY ? PRED_F : 0) // EXPERIMENT (06c1): see encode.ts X_OVERLAY
 
 /** The previous step: what the next step learns from (all caller-owned). */
 interface Last {

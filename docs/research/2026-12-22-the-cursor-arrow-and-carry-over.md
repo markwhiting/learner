@@ -62,7 +62,7 @@ Plan 06b2's failing no-reward life (seed 4) and a healthy one (seed 1) were re-r
 
 - By chance alone, 0 against 3 of 16 happens about one time in nine (one-sided exact test), and 1 against 5 about one time in twelve. The same seeds that fail without the mask pass with it.
 - Among landed-predictor lives with no reward and a random explorer the failure rate here (3 of 16) is higher than the 3 of 36 counted across Plan 06b2's long lives.
-- The mask does not remove the unsteadiness. Seed 16 drifts in both arms; five masked lives end 0.04–0.08 above their own best; two wobbled and recovered (0.74/0.47 at 75,000 steps, 0.85/0.38 at 62,500).
+- The mask does not remove the unsteadiness. Seed 16 drifts in both arms; five more masked lives end 0.05–0.09 above their own best on the random part (corrected 2026-12-29, see below); two wobbled and recovered (0.74/0.47 at 75,000 steps, 0.85/0.38 at 62,500).
 - The mask does nothing for events: clicks that respond stay at 0.87–1.02 on the close-up.
 
 ## 4. What is not answered
@@ -70,3 +70,16 @@ Plan 06b2's failing no-reward life (seed 4) and a healthy one (seed 1) were re-r
 - Why the head's fixed pattern grows in some lives, and why seed 16 drifts with the mask.
 - Whether masked lives fail at longer lengths.
 - The wide view still never beats copy-last. Its head could be switched off at no cost in these lives; that was not run as a life.
+
+## Correction, 2026-12-29
+
+§3 first said five masked lives end 0.04–0.08 above their own best. Recomputed from `runs.json`, it is 0.05–0.09, plus seed 16 at 0.14. Compared with the landed predictor this narrows what the mask can be said to do:
+
+| Random part at 100,000 steps against the life's own best | Landed (seeds 5–16, scored every 12,500 steps) | With the mask (seeds 1–16) |
+|---|---|---|
+| lives ending 0.05 or more above it | 4 of 12 | 6 of 16 |
+| size of the rise in those lives | 0.11, 0.21, 0.46, 0.51 | 0.05–0.09 (five), 0.14 |
+
+- **Late drift is about as common with the mask; it is smaller.** The mask limits the damage and does not remove the cause. "Traced to the cursor arrow" describes where the damage shows, not why a life starts to drift.
+- Landed seeds 1–4 were scored only twice, so they are left out of this table.
+- The 0.75 line on the random part (§3) and the 0.05 line here were chosen after seeing the scores. Only the 0.5 line on the probe part was set beforehand.

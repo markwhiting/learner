@@ -29,3 +29,7 @@
 
 - Q35's carry-over part has a cause and a candidate fix; the wide view and the remaining unsteadiness stay open.
 - Experiment code stays on branch `diag/06b2-experiments`.
+
+## Correction, 2026-12-29 (before any confirmation)
+
+Call 1 overstates. Late drift is about as common with the mask (6 of 16 lives) as without (4 of 12), but smaller (0.05–0.14 against 0.11–0.51). The arrow's repair is where the damage shows; why a life starts to drift is not known. The proposal in call 2 stands as a limit on the damage, not a cure. See the note's correction section.

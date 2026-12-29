@@ -704,8 +704,13 @@ export async function createLearner(opts: {
     constructing = null
   }
   owned.length = 0
+  const LR_T0 = typeof process !== "undefined" ? Number(process.env.X_LR_T0 ?? 0) : 0
   const opt = {
-    step: () => { for (const o of opts_) o.step() },
+    step: () => {
+      // EXPERIMENT (diag/06b4-late-drift): X_LR_T0=n lets both learning rates fall as n / steps once the life is past n steps.
+      if (LR_T0 > 0) opts_.forEach((o, k) => { (o as unknown as { lr: number }).lr = settings.lr * (k === 1 ? settings.headLrScale : 1) * Math.min(1, LR_T0 / Math.max(1, stats.steps)) })
+      for (const o of opts_) o.step()
+    },
     zeroGrad: () => { for (const o of opts_) o.zeroGrad() },
     dispose: () => { for (const o of opts_) o.dispose() },
   }

@@ -125,9 +125,9 @@ async function main() {
   // The fresh-world set is the same for every life (its seeds are its own); "eventful" pools the five rarer events.
   const fresh = FRESH_EVERY > 0 ? buildFreshSet(() => createCanvas(320, 200)) : null
   let freshNow: Record<string, unknown> = {}
-  const scoreFreshNow = async () => {
+  const scoreFreshNow = async (who: Pick<typeof learner, "scoreSet"> = learner) => {
     const perSegment: SetLosses[] = []
-    const r = await scoreFresh({ scoreSet: async set => { const l = await learner.scoreSet(set); perSegment.push(l); return l } }, fresh!)
+    const r = await scoreFresh({ scoreSet: async set => { const l = await who.scoreSet(set); perSegment.push(l); return l } }, fresh!)
     // Plain moves' wide-view score by the room the trajectory started in and by whether the action held a scroll:
     // [transitions, loss ÷ copy-last, mean loss]. A wide-view shift that fires where nothing scrolls shows up here.
     const byRoom: Record<string, { n: number; loss: number; base: number }> = {}
@@ -150,6 +150,22 @@ async function main() {
       .reduce(sum, { n: 0, loss: { periphery: 0, fovea: 0 }, baseline: { periphery: 0, fovea: 0 } })
     return { fresh: { random: ratio(r.parts.random), probe: ratio(r.parts.probe), eventful: ratio(eventful), events: Object.fromEntries(FRESH_EVENTS.map(e => [e, ratio(r.events[e])])), moveWideByRoom } }
   }
+  // Plan 06b4: running averages of the weights, sampled every EMA_EVERY steps with these time constants (in steps). They
+  // never feed back into the life; each is scored on the fresh set beside the life's own weights ("freshEma").
+  const EMA_EVERY = 25
+  const taus = args.has("ema") ? args.get("ema")!.split(",").map(Number) : []
+  const emas: (Float32Array[] | null)[] = taus.map(() => null)
+  let emaNow: Record<string, unknown> = {}
+  const scoreEmas = async () => {
+    const state = { ...(await learner.save()), replay: [] }
+    const out: Record<string, unknown> = {}
+    for (let k = 0; k < taus.length; k++) {
+      const twin = await createLearner({ backend: createCpuBackend(), state: { ...state, params: emas[k]!.map(p => p.slice()) } })
+      out[taus[k]!] = (await scoreFreshNow(twin)).fresh
+      twin.dispose()
+    }
+    return { freshEma: out }
+  }
   const flush = (step: number) => {
     const n = win.length; if (!n) return
     const f = (p: (r: Row) => boolean) => win.filter(p).length / n
@@ -158,7 +174,7 @@ async function main() {
     const hist = (key: "move" | "button" | "scroll" | "key", k: number) => { const c = new Array<number>(k).fill(0); for (const r of win) c[r[key]]!++; return c }
     const st = learner.stats()
     const w = {
-      step, cu: +st.cu.toFixed(1), n, ...broadNow, ...freshNow,
+      step, cu: +st.cu.toFixed(1), n, ...broadNow, ...freshNow, ...emaNow,
       heldOut: +mean(heldSeries.splice(0)).toFixed(4), own: +(st.predLoss / st.baselineLoss).toFixed(4),
       meanCopyLast: +mean(cl).toExponential(3), meanCopyLastP: +mean(win.map(r => r.clP)).toExponential(3), meanCopyLastF: +mean(win.map(r => r.clF)).toExponential(3),
       meanReward: +mean(rs).toFixed(4), fracRewardPos: +f(r => r.r > 0).toFixed(3), fracRewardNeg: +f(r => r.r < 0).toFixed(3),
@@ -183,6 +199,7 @@ async function main() {
     console.log(JSON.stringify(w))
     win = []
     freshNow = {}
+    emaNow = {}
   }
 
   for (let step = 1; step <= STEPS; step++) {
@@ -227,7 +244,16 @@ async function main() {
       const to = caregiver.decide(world.state().room, world.rooms())
       if (to !== null) { world.bringToFront(to as Parameters<typeof world.bringToFront>[0]); carries++ }
     }
-    if (fresh && step % FRESH_EVERY === 0) freshNow = await scoreFreshNow()
+    if (taus.length && step % EMA_EVERY === 0) {
+      const now = await learner.readParams()
+      taus.forEach((tau, k) => {
+        const e = emas[k]
+        if (!e) { emas[k] = now.map(p => p.slice()); return }
+        const w = Math.max(EMA_EVERY / tau, EMA_EVERY / step) // a plain mean until the life is tau steps old
+        for (let i = 0; i < e.length; i++) { const a = e[i]!, b = now[i]!; for (let j = 0; j < a.length; j++) a[j]! += w * (b[j]! - a[j]!) }
+      })
+    }
+    if (fresh && step % FRESH_EVERY === 0) { freshNow = await scoreFreshNow(); if (taus.length) emaNow = await scoreEmas() }
     if (step % WIN === 0) { if (broad) broadNow = await scoreBroad(await learner.readParams(), widths, broad); flush(step) }
   }
   if (OUT) writeFileSync(OUT, JSON.stringify({ seed: SEED, steps: STEPS, settings, widths, windows }, null, 1))

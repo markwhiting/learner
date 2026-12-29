@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest"
 import { FOVEA, PERIPHERY, PRED_FOVEA, WORLD, emptyObservation } from "@blanktab/interface"
 import type { Observation } from "@blanktab/interface"
 import { createCpuBackend, createRng, getDefaultBackend, gradCheck, tensor } from "@blanktab/tensor"
-import { ACTION_DIM, SURROUND, SURROUND_MARGIN, foveaSurround, targetsFromObs } from "../src/encode"
+import { ACTION_DIM, SURROUND, SURROUND_MARGIN, foveaSurround, foveaUnder, targetsFromObs } from "../src/encode"
 import { SHIFT_TAPS, createFoveaShift } from "../src/shift"
 
 const FW = PRED_FOVEA.width, FH = PRED_FOVEA.height, FC = PRED_FOVEA.channels
@@ -173,5 +173,30 @@ describe("fovea shift over the surround (Plan 06a1)", () => {
     for (const h of held) h.dispose()
     shift.dispose()
     expect(be.stats.liveBuffers).toBe(before)
+  })
+})
+
+describe("what is under the close-up (Plan 06b3)", () => {
+  it("targetsFromObs gives it only when asked, with or without the surround", () => {
+    const o = frame(160, 100)
+    expect("under" in targetsFromObs(o, true)).toBe(false)
+    expect("under" in targetsFromObs(o, { surround: true })).toBe(false)
+    const t = targetsFromObs(o, { surround: true, under: true })
+    expect(t.under).toEqual(foveaUnder(o))
+    expect(t.surround).toEqual(targetsFromObs(o, true).surround)
+  })
+
+  it("each cell is the periphery cell under its centre, off-screen cells are black, and it never reads the close-up", () => {
+    for (const [cx, cy] of [[160, 100], [0, 0], [319, 199], [37, 11], [161, 101]] as const) {
+      const o = frame(cx, cy)
+      const u = foveaUnder(o)
+      expect(u.length).toBe(PF)
+      for (let i = 0; i < FH; i++) for (let j = 0; j < FW; j++) {
+        const wx = cx - FOVEA.width / 2 + 2 * j + 1, wy = cy - FOVEA.height / 2 + 2 * i + 1
+        const off = wx < 0 || wx >= WORLD.width || wy < 0 || wy >= WORLD.height
+        const want = off ? [0, 0, 0] : [Math.floor(wx / 4) / 255, Math.floor(wy / 4) / 255, 7 / 255]
+        for (let c = 0; c < 3; c++) expect(u[(i * FW + j) * FC + c], `${cx},${cy} cell ${i},${j}`).toBeCloseTo(want[c]!, 6)
+      }
+    }
   })
 })

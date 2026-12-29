@@ -3,7 +3,8 @@ import { Adam, add, backward, readSyncCpu, createCpuBackend, createRng, detach, 
 import type { Tensor } from "@blanktab/tensor"
 import { PERIPHERY, FOVEA } from "@blanktab/interface"
 import { ACTION_DIM, SURROUND } from "../src/encode"
-import { CPU_WIDTHS, FIRST_LAYER_PARAMS, GPU_WIDTHS, SHIFT_TAPS, createModel } from "../src/model"
+import { CPU_WIDTHS, FIRST_LAYER_PARAMS, GPU_WIDTHS, SHIFT_TAPS, STAYS_PUT_LOGIT, createModel } from "../src/model"
+import { createFoveaShift } from "../src/shift"
 import type { ModelOptions, Widths } from "../src/model"
 
 const rand = (n: number, seed: number) => {
@@ -365,5 +366,95 @@ describe("the predictor's optional mechanisms (Plan 06a1)", () => {
     opt.dispose()
     m.dispose()
     expect(be.stats.liveBuffers).toBe(0)
+  })
+})
+
+describe("the stays-put mask (ModelOptions.staysPut; Plan 06b3)", () => {
+  const TINY: Widths = { conv1: 2, conv2: 2, enc: 4, hidden: 4 }
+  const ON: ModelOptions = { foveaSurround: true, staysPut: true }
+  /** A base with its surround (whose middle is the base's fovea) and what is under it. */
+  const fullBase = (be = getDefaultBackend()) => {
+    const fovea = rand(768, 5), sur = rand(SURROUND.width * SURROUND.height * 3, 6)
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) for (let c = 0; c < 3; c++) sur[((y + 8) * SURROUND.width + x + 8) * 3 + c] = fovea[(y * 16 + x) * 3 + c]!
+    return {
+      periphery: tensor(rand(3000, 4), [1, 3000], { backend: be }), fovea: tensor(fovea, [1, 768], { backend: be }),
+      surround: tensor(sur, [1, sur.length], { backend: be }), under: tensor(rand(768, 8), [1, 768], { backend: be }),
+    }
+  }
+  const mask = (m: { params: readonly Tensor[] }) => m.params.at(-5)!
+
+  it("adds one parameter, just before the output layers; every other parameter's fresh value is unchanged", async () => {
+    const be = createCpuBackend()
+    const plain = createModel(be, 5, TINY), m = createModel(be, 5, TINY, undefined, ON)
+    expect(m.params.length).toBe(plain.params.length + 1)
+    expect(m.paramCount).toBe(plain.paramCount + 256)
+    expect(mask(m).shape).toEqual([256, 1])
+    expect([...(await mask(m).read())].every(v => v === STAYS_PUT_LOGIT)).toBe(true)
+    const others = m.params.filter(t => t !== mask(m))
+    for (let i = 0; i < plain.params.length; i++) expect(await others[i]!.read()).toEqual(await plain.params[i]!.read())
+    expect(m.outputParams).toEqual(m.params.slice(-4))
+    expect(m.residualParams.includes(mask(m))).toBe(false)
+    plain.dispose()
+    m.dispose()
+    expect(be.stats.liveBuffers).toBe(0)
+  })
+
+  it("is refused without the surround, and predict refuses a base without what is under it", () => {
+    const be = createCpuBackend()
+    expect(() => createModel(be, 2, TINY, undefined, { staysPut: true })).toThrow(/staysPut needs foveaSurround/)
+    expect(be.stats.liveBuffers).toBe(0)
+    const m = createModel(be, 2, TINY, undefined, ON)
+    const { periphery, fovea, surround } = fullBase(be)
+    expect(() => m.predict(m.zeroState(), oneHot(be), { periphery, fovea, surround })).toThrow(/base\.under/)
+  })
+
+  it("a newborn predicts exactly copy-last, whatever the mask holds", async () => {
+    const be = createCpuBackend()
+    const m = createModel(be, 7, CPU_WIDTHS, undefined, ON)
+    const b = fullBase(be)
+    const h = m.core(inputs(be), m.zeroState())
+    for (const logit of [STAYS_PUT_LOGIT, 0, 30]) {
+      poke(mask(m), () => logit)
+      const p = m.predict(h, oneHot(be), b)
+      expect(await p.periphery.read()).toEqual(await b.periphery.read())
+      expect(await p.fovea.read()).toEqual(await b.fovea.read())
+    }
+  })
+
+  it("with a live shift and one cell masked: that cell keeps its value, the cell it would have moved to takes what is under it, the rest moves as before", async () => {
+    const be = createCpuBackend()
+    const [sur, m] = [createModel(be, 2, TINY, undefined, { foveaSurround: true }), createModel(be, 2, TINY, undefined, ON)]
+    for (const [k, off] of [[sur, 0], [m, 1]] as const) {
+      const [x, y, gate] = k.params.slice(-11 - off, -8 - off) as [Tensor, Tensor, Tensor]
+      poke(x, i => (i % SHIFT_TAPS === 8 + 3 ? 30 : 0)) // three target pixels, one-hot
+      poke(y, i => (i % SHIFT_TAPS === 8 ? 30 : 0))
+      poke(gate, () => 0.25) // four hot action entries: gate 1
+    }
+    const at = 6 * 16 + 9 // the masked cell (row 6, column 9): its content would move to column 6
+    poke(mask(m), i => (i === at ? 40 : -40))
+    const b = fullBase(be)
+    const [a, c] = [await sur.predict(sur.zeroState(), oneHot(be), b).fovea.read(), await m.predict(m.zeroState(), oneHot(be), b).fovea.read()]
+    const [fovea, under] = [await b.fovea.read(), await b.under.read()]
+    for (let cell = 0; cell < 256; cell++) for (let ch = 0; ch < 3; ch++) {
+      const i = cell * 3 + ch
+      const want = cell === at ? fovea[i]! : cell === at - 3 ? under[at * 3 + ch]! : a[i]!
+      expect(c[i], `cell ${cell}`).toBeCloseTo(want, 5)
+    }
+  })
+
+  it("passes gradCheck through predict, for the state, the action and the mask", () => {
+    const m = createModel(getDefaultBackend(), 3, TINY, undefined, ON)
+    const r = createRng(12)
+    const signed = () => (r() < 0.5 ? -1 : 1) * (0.2 + 0.4 * r())
+    for (const t of [...m.params.slice(-4), ...m.params.slice(-12, -9)]) poke(t, signed)
+    poke(mask(m), signed)
+    const b = fullBase()
+    const h = Float32Array.from({ length: 4 }, signed), a = Float32Array.from({ length: ACTION_DIM }, signed)
+    expect(gradCheck((hh, aa) => m.predict(hh, aa, b).fovea, [{ data: h, shape: [1, 4] }, { data: a, shape: [1, ACTION_DIM] }])).toBeLessThan(5e-2)
+    // The mask itself, through the shift term it acts in.
+    const shift = createFoveaShift(getDefaultBackend(), { surround: true })
+    const [x, y, gate] = m.params.slice(-12, -9) as [Tensor, Tensor, Tensor]
+    const act = tensor(a, [1, ACTION_DIM])
+    expect(gradCheck(mk => shift.term(act, b.fovea, { x, y, gate }, { surround: b.surround, stays: { mask: mk, under: b.under } }), [{ data: Float32Array.from({ length: 768 }, () => 0.2 + 0.6 * r()), shape: [1, 768] }])).toBeLessThan(5e-2)
   })
 })

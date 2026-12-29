@@ -1563,17 +1563,18 @@ describe("the predictor's optional mechanisms (foveaSurround, shiftGain; Plan 06
   const ALL = { foveaSurround: 1, shiftGain: 4 }
 
   it("are not among DEFAULT_SETTINGS: today's learner has none, and its settings keys are unchanged", () => {
-    expect(MECHANISMS).toEqual(["foveaSurround"])
+    expect(MECHANISMS).toEqual(["foveaSurround", "staysPut"])
     for (const k of MECHANISMS) expect(k in DEFAULT_SETTINGS).toBe(false)
     expect(Object.keys(DEFAULT_SETTINGS).at(-1)).toBe("gamma")
   })
 
   it("clampSettings: absent stays absent; from 0.5 up is 1, below is 0; NaN, null or a string → RangeError", () => {
     for (const k of MECHANISMS) {
+      const needs = k === "staysPut" ? { foveaSurround: 1 } : {}
       expect(k in clampSettings(DEFAULT_SETTINGS)).toBe(false)
-      for (const [given, want] of [[1, 1], [0, 0], [0.5, 1], [7, 1], [0.49, 0], [-3, 0]] as const) expect(clampSettings({ ...DEFAULT_SETTINGS, [k]: given })[k], `${k} ${given}`).toBe(want)
+      for (const [given, want] of [[1, 1], [0, 0], [0.5, 1], [7, 1], [0.49, 0], [-3, 0]] as const) expect(clampSettings({ ...DEFAULT_SETTINGS, ...needs, [k]: given })[k], `${k} ${given}`).toBe(want)
       for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, null, "1", true]) {
-        expect(() => clampSettings({ ...DEFAULT_SETTINGS, [k]: bad as unknown as number }), `${k} ${String(bad)}`).toThrow(RangeError)
+        expect(() => clampSettings({ ...DEFAULT_SETTINGS, ...needs, [k]: bad as unknown as number }), `${k} ${String(bad)}`).toThrow(RangeError)
       }
     }
   })
@@ -1595,7 +1596,7 @@ describe("the predictor's optional mechanisms (foveaSurround, shiftGain; Plan 06
     // screen's edge (black padding comes in), which this run reaches after some thirty steps.
     const plain = await run({ seed: 72, steps: 120, settings: { bufferSize: 16 } })
     const plainParams = await plain.learner.readParams()
-    for (const k of MECHANISMS) {
+    for (const k of ["foveaSurround"] as const) {
       const r = await run({ seed: 72, steps: 120, settings: { bufferSize: 16, [k]: 1 } })
       // The first update's loss before any learning is copy-last's: the mechanism starts as nothing.
       expect(r.updates[0]!.lossBefore, k).toBe(plain.updates[0]!.lossBefore)
@@ -1673,5 +1674,89 @@ describe("the predictor's optional mechanisms (foveaSurround, shiftGain; Plan 06
     const state = await learner.save()
     learner.dispose()
     await expect(createLearner({ backend: createCpuBackend(), state: { ...state, settings: { ...state.settings, foveaSurround: 0.7 } } })).rejects.toThrow(/foveaSurround/)
+  })
+})
+
+describe("the stays-put mask (settings.staysPut; Plan 06b3)", { timeout: 120_000 }, () => {
+  const ON = { foveaSurround: 1, staysPut: 1 }
+  // Beside the screen's corner, so the close-up changes from the first steps (see the surround's tests).
+  const corner = () => createSyntheticStream({ start: { x: 12, y: 12 } })
+
+  it("needs foveaSurround: refused without it, when set at birth and in a saved state", async () => {
+    expect(() => clampSettings({ ...DEFAULT_SETTINGS, staysPut: 1 })).toThrow(/staysPut needs foveaSurround/)
+    expect(() => clampSettings({ ...DEFAULT_SETTINGS, staysPut: 1, foveaSurround: 0 })).toThrow(/staysPut needs foveaSurround/)
+    expect(clampSettings({ ...DEFAULT_SETTINGS, staysPut: 0 }).staysPut).toBe(0)
+  })
+
+  it("at 0 it is bit-identical to a learner without the setting, alone and with the surround", async () => {
+    for (const base of [{}, { foveaSurround: 1 }]) {
+      const a = await run({ seed: 81, steps: 80, sleepEvery: 20, stream: corner(), settings: { bufferSize: 16, ...base } })
+      const b = await run({ seed: 81, steps: 80, sleepEvery: 20, stream: corner(), settings: { bufferSize: 16, ...base, staysPut: 0 } })
+      expect(b.actions).toEqual(a.actions)
+      expect(b.updates).toEqual(a.updates)
+      const [sa, sb] = [await a.learner.save(), await b.learner.save()]
+      const { staysPut, ...rest } = sb.settings
+      expect(staysPut).toBe(0)
+      expect(firstDifference({ ...sb, settings: rest }, sa)).toBeNull()
+      for (const r of [a, b]) r.learner.dispose()
+    }
+  })
+
+  it("on: starts from copy-last, adds one parameter of 256 before the output layers, learns it, and frees everything", async () => {
+    const plain = await run({ seed: 82, steps: 80, stream: corner(), settings: { bufferSize: 16, foveaSurround: 1 } })
+    const r = await run({ seed: 82, steps: 80, stream: corner(), settings: { bufferSize: 16, ...ON } })
+    expect(r.updates[0]!.lossBefore).toBe(plain.updates[0]!.lossBefore)
+    expect(r.updates.every(u => Number.isFinite(u.lossBefore) && Number.isFinite(u.lossAfter))).toBe(true)
+    const [with_, without] = [(await r.learner.readParams()).map(q => q.length), (await plain.learner.readParams()).map(q => q.length)]
+    expect(with_).toEqual([...without.slice(0, -4), 256, ...without.slice(-4)])
+    const mask = (await r.learner.readParams()).at(-5)!
+    expect(mask.some(v => v !== -4)).toBe(true)
+    for (const x of [plain, r]) {
+      x.learner.dispose()
+      expect(x.be.stats.liveBuffers).toBe(0)
+    }
+  })
+
+  it("save at step 60, load, 60 more steps = an uninterrupted 120-step run; the state fits only its own setting", async () => {
+    const settings = { bufferSize: 16, ...ON }
+    const full = await run({ seed: 83, steps: 120, sleepEvery: 20, stream: corner(), settings })
+    const world = corner()
+    const first = await run({ seed: 83, steps: 60, sleepEvery: 20, stream: world, settings })
+    const state = await first.learner.save()
+    expect(state.settings).toMatchObject(ON)
+    first.learner.dispose()
+    const second = await run({ seed: -1, steps: 60, sleepEvery: 20, stream: world, state })
+    expect([...first.actions, ...second.actions]).toEqual(full.actions)
+    expect([...first.updates, ...second.updates]).toEqual(full.updates)
+    expect(firstDifference(await second.learner.save(), await full.learner.save())).toBeNull()
+    for (const r of [full, second]) r.learner.dispose()
+    expect(second.be.stats.liveBuffers).toBe(0)
+    const be = createCpuBackend()
+    for (const change of [{ staysPut: 0 }, { foveaSurround: 0 }]) {
+      await expect(createLearner({ backend: be, state: { ...state, settings: { ...state.settings, ...change } } })).rejects.toThrow(RangeError)
+    }
+    expect(be.stats.liveBuffers).toBe(0)
+  })
+
+  it("scoreSet, the held-out check, replayLoss and a frozen run all work and leak nothing", async () => {
+    const be = createCpuBackend()
+    const set = syntheticHeldOut(7, 12)
+    const learner = await createLearner({ backend: be, seed: 84, widths: TINY, settings: { ...DEFAULT_SETTINGS, bufferSize: 16, replayPerSleep: 4, ...ON }, heldOut: set })
+    const world = corner()
+    for (let i = 0; i < 40; i++) world.act(await learner.step(world.observe()))
+    await learner.sleep()
+    expect(Number.isFinite(learner.stats().heldOutLoss)).toBe(true)
+    const live = be.stats.liveBuffers
+    const losses = await learner.scoreSet(set)
+    expect([...losses.periphery, ...losses.fovea].every(Number.isFinite)).toBe(true)
+    expect(Number.isFinite(await learner.replayLoss())).toBe(true)
+    const frozen = learner.frozenRun({ seed: 3, measureLoss: true })
+    const other = createSyntheticStream()
+    for (let i = 0; i < 20; i++) other.act(await frozen.step(other.observe()))
+    expect(Number.isFinite(frozen.result().predLoss)).toBe(true)
+    frozen.dispose()
+    expect(be.stats.liveBuffers).toBe(live)
+    learner.dispose()
+    expect(be.stats.liveBuffers).toBe(0)
   })
 })

@@ -1,7 +1,7 @@
 # 0037 — Plan 06b3 calls: the carry-over failure is the cursor arrow's repair; a stays-put mask is proposed as an optional setting
 
 - **Date:** 2026-12-22
-- **Status:** proposed
+- **Status:** accepted in part (2026-12-29, user: call 2, as recorded in 0038); the other calls remain the agent's
 - **Decided by:** agent proposal awaiting confirmation, under the user's standing instruction to keep moving and label design calls. The direction is the user's (0036).
 - **Resolves:** the choices of `docs/plans/2026-12-22-06b3-carry-over.md`; part of Q35
 

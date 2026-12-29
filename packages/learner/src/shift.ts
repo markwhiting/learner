@@ -79,6 +79,12 @@ export interface ShiftParams {
 export interface ShiftContext {
   /** The fovea's surround [1, SURROUND] (HWC, encode.ts foveaSurround): what a move brings in comes from it, not black. */
   surround?: Tensor
+  /**
+   * What stays put when the view moves (Plan 06b3; with `surround` only): `mask` [1,PRED_F] in 0..1, and `under`
+   * [1,PRED_F] (HWC, encode.ts foveaUnder), the close-up's area as the wide view shows it. A masked cell is not carried
+   * along by the shift (what is translated there is `under`), and it keeps its own value whatever is shifted onto it.
+   */
+  stays?: { mask: Tensor; under: Tensor }
 }
 
 /**
@@ -105,7 +111,8 @@ export interface FoveaShift {
   translateSurround(surround: Tensor, kx: Tensor, ky: Tensor): Tensor
   /**
    * The prediction term g(a)·(translate(base; kernel(a, p.x), kernel(a, p.y)) − base), [1,PRED_F]; 0 while g(a) = 0.
-   * With `ctx.surround` the translation is translateSurround of it (its middle must be `base`).
+   * With `ctx.surround` the translation is translateSurround of it (its middle must be `base`). With `ctx.stays` too,
+   * (1 − mask)·g(a)·(translateSurround(surround with base + mask·(under − base) in its middle) − base): still 0 while g(a) = 0.
    */
   term(action: Tensor, base: Tensor, p: ShiftParams, ctx?: ShiftContext): Tensor
   dispose(): void
@@ -172,8 +179,18 @@ export function createFoveaShift(backend: Backend, opts: { surround?: boolean; g
     translateSurround,
     term: (action, base, p, ctx) => composite(() => {
       const kx = kernel(action, p.x), ky = kernel(action, p.y)
+      const gate = matmul(action, p.gate)
+      if (ctx?.stays) {
+        if (!ctx.surround) throw new Error("shift: ctx.stays needs ctx.surround")
+        const { mask, under } = ctx.stays
+        // The translation is linear, so replacing the middle's masked cells adds the translated difference (it ends at
+        // the fovea's edge, hence zero fill): far cheaper than writing the difference into a new surround.
+        const moved = add(translateSurround(ctx.surround, kx, ky), translate(mul(mask, sub(under, base)), kx, ky))
+        const term = mul(sub(moved, base), gate)
+        return sub(term, mul(mask, term))
+      }
       const moved = ctx?.surround ? translateSurround(ctx.surround, kx, ky) : translate(base, kx, ky)
-      return mul(sub(moved, base), matmul(action, p.gate))
+      return mul(sub(moved, base), gate)
     }),
     dispose() {
       for (const t of consts) t.dispose()

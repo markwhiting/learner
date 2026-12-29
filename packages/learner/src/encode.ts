@@ -9,6 +9,8 @@ export interface Targets {
   fovea: Float32Array
   /** The fovea's surround (foveaSurround), when asked for: only ever a prediction's base, never a target. */
   surround?: Float32Array
+  /** The close-up's own area as the wide view shows it (foveaUnder), when asked for: only ever a prediction's base. */
+  under?: Float32Array
 }
 
 /** Fovea-target cells of surround on each side of the fovea: the fovea shift's reach (shift.ts checks they agree). */
@@ -66,14 +68,19 @@ export function obsToInputs(o: Observation): Inputs {
   }
 }
 
-/** The prediction targets of a frame; with `surround`, also the fovea's surround (a base's, see foveaSurround). */
-export function targetsFromObs(o: Observation, surround = false): Targets {
+/** What else a prediction's base carries, besides the targets (Targets.surround, Targets.under). */
+export interface BaseParts { surround?: boolean; under?: boolean }
+
+/** The prediction targets of a frame; as a base, also the fovea's surround (`true` or `surround`) and what is under it (`under`). */
+export function targetsFromObs(o: Observation, parts: boolean | BaseParts = false): Targets {
+  const { surround = false, under = false } = typeof parts === "boolean" ? { surround: parts } : parts
   const t: Targets = { periphery: boxDown2("periphery", o.periphery, PERIPHERY), fovea: boxDown2("fovea", o.fovea, FOVEA) }
   if (t.periphery.length !== PRED_PERIPHERY.width * PRED_PERIPHERY.height * PRED_PERIPHERY.channels
     || t.fovea.length !== PRED_FOVEA.width * PRED_FOVEA.height * PRED_FOVEA.channels) {
     throw new Error("target size does not match PRED_* constants")
   }
   if (surround) t.surround = foveaSurround(o, t.fovea)
+  if (under) t.under = foveaUnder(o)
   return t
 }
 
@@ -104,13 +111,32 @@ export function foveaSurround(o: Observation, fovea: Float32Array): Float32Array
         for (let c = 0; c < C; c++) out[at + c] = fovea[(u * PRED_FOVEA.width + v) * C + c]!
         continue
       }
-      // The cell covers CELL_PX world pixels from (x0 + j·CELL_PX, y0 + i·CELL_PX): its centre picks the periphery cell.
-      const wx = x0 + j * CELL_PX + CELL_PX / 2, wy = y0 + i * CELL_PX + CELL_PX / 2
-      if (wx < 0 || wx >= WORLD.width || wy < 0 || wy >= WORLD.height) continue
-      const from = (Math.floor(wy / PERIPHERY_PX) * PERIPHERY.width + Math.floor(wx / PERIPHERY_PX)) * PERIPHERY.channels
-      for (let c = 0; c < C; c++) out[at + c] = o.periphery[from + c]! / 255
+      peripheryCell(o, x0 + j * CELL_PX, y0 + i * CELL_PX, out, at)
     }
   }
+  return out
+}
+
+/**
+ * Writes to out[at..] the periphery cell under the centre of the fovea-target cell whose top-left world pixel is
+ * (x, y) (it covers CELL_PX world pixels each way); a cell off the screen is left as it is (black).
+ */
+function peripheryCell(o: Observation, x: number, y: number, out: Float32Array, at: number): void {
+  const wx = x + CELL_PX / 2, wy = y + CELL_PX / 2
+  if (wx < 0 || wx >= WORLD.width || wy < 0 || wy >= WORLD.height) return
+  const from = (Math.floor(wy / PERIPHERY_PX) * PERIPHERY.width + Math.floor(wx / PERIPHERY_PX)) * PERIPHERY.channels
+  for (let c = 0; c < PERIPHERY.channels; c++) out[at + c] = o.periphery[from + c]! / 255
+}
+
+/**
+ * The close-up's own area as the wide view shows it (Plan 06b3, settings.staysPut), at the close-up's target scale
+ * (HWC, 0..1): each fovea-target cell takes the periphery cell under its centre, by the same geometry as foveaSurround.
+ */
+export function foveaUnder(o: Observation): Float32Array {
+  const { width: W, height: H, channels: C } = PRED_FOVEA
+  const out = new Float32Array(W * H * C)
+  const x0 = Math.round(unit(o.cursor.x) * WORLD.width) - FOVEA.width / 2, y0 = Math.round(unit(o.cursor.y) * WORLD.height) - FOVEA.height / 2
+  for (let i = 0; i < H; i++) for (let j = 0; j < W; j++) peripheryCell(o, x0 + j * CELL_PX, y0 + i * CELL_PX, out, (i * W + j) * C)
   return out
 }
 

@@ -1,6 +1,6 @@
 // Offline diagnostic for docs/research/2026-11-17-task-and-target-introspection.md (not part of the product): the real learner on the CPU backend in the real four-room world with
 // the real caregiver and held-out set, instrumented from the harness side (privileged trace used for diagnosis only).
-//   npx tsx tools/probe/introspect-probe.ts --seed 1 --steps 25000 [--curiosityWeight 0] [--residualDecay 0 --bufferSize 25000 --replayPerSleep 250] [--reservoirShare 1] [--foveaSurround 1] [--shiftGain 16] [--rooms crib] [--ext respond] [--freshEvery 5000] [--out file.json] [--dumpParams weights.json]
+//   npx tsx tools/probe/introspect-probe.ts --seed 1 --steps 25000 [--curiosityWeight 0] [--residualDecay 0 --bufferSize 25000 --replayPerSleep 250] [--reservoirShare 1] [--foveaSurround 1 [--staysPut 1]] [--shiftGain 16] [--rooms crib] [--ext respond] [--freshEvery 5000] [--out file.json] [--dumpParams weights.json]
 // The environment switches X_LP, X_SHIFT_MOVE_ONLY and X_EXT_WEIGHT (with --ext respond) are read only by the experiment code on the branch diag/learner-introspect; on main they do nothing.
 import { createCanvas } from "@napi-rs/canvas"
 import { decodeMove, type Action, type Observation } from "@blanktab/interface"
@@ -21,9 +21,9 @@ const widths = args.get("widths") === "gpu" ? GPU_WIDTHS : CPU_WIDTHS
 const settings: LearnerSettings = { ...DEFAULT_SETTINGS }
 for (const k of Object.keys(settings) as (keyof LearnerSettings)[]) if (args.has(k)) settings[k] = Number(args.get(k))
 if (args.has("reservoirShare")) settings.reservoirShare = Number(args.get("reservoirShare")) // optional, so not among the defaults' keys
-for (const k of MECHANISMS) if (args.has(k)) settings[k] = Number(args.get(k)) // Plan 06a1's optional predictor mechanisms (1 = on)
+for (const k of MECHANISMS) if (args.has(k)) settings[k] = Number(args.get(k)) // the optional predictor mechanisms (1 = on)
 if (args.has("shiftGain")) settings.shiftGain = Number(args.get("shiftGain"))
-const modelOptions = { foveaSurround: settings.foveaSurround === 1, ...(settings.shiftGain !== undefined ? { shiftGain: settings.shiftGain } : {}) }
+const modelOptions = { foveaSurround: settings.foveaSurround === 1, staysPut: settings.staysPut === 1, ...(settings.shiftGain !== undefined ? { shiftGain: settings.shiftGain } : {}) }
 const NO_CAREGIVER = args.get("caregiver") === "off"
 const OUT = args.get("out")
 const DUMP_PARAMS = args.get("dumpParams") // write the final weights (Model.params order) as JSON, for offline analysis
@@ -58,11 +58,12 @@ async function scoreBroad(params: Float32Array[], w: Widths, set: ReturnType<typ
   const byMag: Record<string, [number, number]> = {}
   for (let i = 0; i < set.actions.length; i++) {
     if (i % 40 === 0) { h.dispose(); h = m.zeroState() }
-    const inp = obsToInputs(set.obs[i]!), base = targetsFromObs(set.obs[i]!, modelOptions.foveaSurround), y = targetsFromObs(set.obs[i + 1]!)
+    const inp = obsToInputs(set.obs[i]!), base = targetsFromObs(set.obs[i]!, { surround: modelOptions.foveaSurround, under: modelOptions.staysPut }), y = targetsFromObs(set.obs[i + 1]!)
     const its = [T(inp.periphery, [3, 50, 80]), T(inp.fovea, [3, 32, 32]), T(inp.proprio, [1, 3]), T(base.periphery, [1, base.periphery.length]), T(base.fovea, [1, base.fovea.length]), T(actionOneHot(set.actions[i]!), [1, 76])] as [Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
     const hNext = noGrad(() => composite(() => m.core({ periphery: its[0], fovea: its[1], proprio: its[2] }, h)))
     const sur = base.surround ? T(base.surround, [1, base.surround.length]) : null
-    const pr = noGrad(() => m.predict(hNext, its[5], { periphery: its[3], fovea: its[4], ...(sur ? { surround: sur } : {}) }))
+    const und = base.under ? T(base.under, [1, base.under.length]) : null
+    const pr = noGrad(() => m.predict(hNext, its[5], { periphery: its[3], fovea: its[4], ...(sur ? { surround: sur } : {}), ...(und ? { under: und } : {}) }))
     const [vp, vf] = await Promise.all([pr.periphery.read(), pr.fovea.read()])
     const eP = sqv(vp, y.periphery), eF = sqv(vf, y.fovea), bP = sqv(base.periphery, y.periphery), bF = sqv(base.fovea, y.fovea)
     lP += eP; lF += eF; cP += bP; cF += bF
@@ -70,6 +71,7 @@ async function scoreBroad(params: Float32Array[], w: Widths, set: ReturnType<typ
     const e = (byMag[k] ??= [0, 0]); e[0] += eF; e[1] += bF
     for (const x of [...its, pr.periphery, pr.fovea, h]) x.dispose()
     sur?.dispose()
+    und?.dispose()
     h = hNext
   }
   h.dispose(); m.dispose()

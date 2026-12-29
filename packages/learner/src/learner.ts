@@ -61,8 +61,12 @@ export interface LearnerSettings {
    * life: what the shift's weights learn depends on them. Clamped to 0 or 1.
    * - foveaSurround: what a move brings into the close-up comes from the wide view around it, not black
    *   (encode.ts foveaSurround).
+   * - staysPut (Plan 06b3; needs foveaSurround): a learned mask over the close-up for what stays put when the view
+   *   moves, such as the cursor's arrow (model.ts ModelOptions). It adds a parameter, so a saved state only fits its
+   *   own setting.
    */
   foveaSurround?: number
+  staysPut?: number
   /**
    * The gain on the fovea shift's learned kernel logits (Plan 06a1; shift.ts createFoveaShift). Absent: 1, and
    * bit-exact to the learner without it (it is not among DEFAULT_SETTINGS). Clamped into SHIFT_GAIN_RANGE. Fixed for a
@@ -71,7 +75,7 @@ export interface LearnerSettings {
   shiftGain?: number
 }
 /** The optional on/off predictor mechanisms among the settings. */
-export const MECHANISMS = ["foveaSurround"] as const
+export const MECHANISMS = ["foveaSurround", "staysPut"] as const
 /** The default TD discount (DEFAULT_SETTINGS.gamma), and the one a state saved without gamma resumes with. */
 export const GAMMA = 0.9
 export const DEFAULT_SETTINGS: LearnerSettings = Object.freeze({
@@ -298,6 +302,7 @@ export function clampSettings(s: LearnerSettings): LearnerSettings {
     if (!(typeof v === "number" && Number.isFinite(v))) throw new RangeError(`${k} must be a finite number, got ${String(v)}`)
     mechanisms[k] = v >= 0.5 ? 1 : 0
   }
+  if (mechanisms.staysPut === 1 && mechanisms.foveaSurround !== 1) throw new RangeError("staysPut needs foveaSurround")
   const gain: unknown = (s as { shiftGain?: unknown }).shiftGain
   if (gain !== undefined && !(typeof gain === "number" && Number.isFinite(gain))) throw new RangeError(`shiftGain must be a finite number, got ${String(gain)}`)
   const clamp = (v: number, [lo, hi]: readonly [number, number]) => Math.min(hi, Math.max(lo, v))
@@ -516,8 +521,8 @@ const copyObs = (o: Observation): Observation => ({
 
 interface InputTensors { periphery: Tensor; fovea: Tensor; proprio: Tensor }
 
-/** A frame's targets on the device; `surround` (the fovea's, with settings.foveaSurround) only serves it as a base. */
-interface TargetTensors { periphery: Tensor; fovea: Tensor; surround?: Tensor }
+/** A frame's targets on the device; `surround` and `under` (settings.foveaSurround, staysPut) only serve it as a base. */
+interface TargetTensors { periphery: Tensor; fovea: Tensor; surround?: Tensor; under?: Tensor }
 const SURROUND_LEN = SURROUND.width * SURROUND.height * SURROUND.channels
 
 /** The previous step: what the next step learns from (all caller-owned). */
@@ -583,9 +588,9 @@ export async function createLearner(opts: {
   const widths: Widths = saved ? saved.widths : (opts as { widths: Widths }).widths
   // A saved state without gamma (from before Plan 05a) resumes at GAMMA, and its next save() writes it.
   const settings = saved ? { ...saved.settings, gamma: saved.settings.gamma ?? GAMMA } : clampSettings((opts as { settings: LearnerSettings }).settings)
-  /** With foveaSurround every base carries the fovea's surround (a frame's targets are the next transition's base). */
-  const surroundOn = settings.foveaSurround === 1
-  const model = createModel(backend, seed, widths, saved?.params, { foveaSurround: surroundOn, ...(settings.shiftGain !== undefined ? { shiftGain: settings.shiftGain } : {}) })
+  /** What every base carries besides the targets (a frame's targets are the next transition's base). */
+  const baseParts = { surround: settings.foveaSurround === 1, under: settings.staysPut === 1 }
+  const model = createModel(backend, seed, widths, saved?.params, { foveaSurround: baseParts.surround, staysPut: baseParts.under, ...(settings.shiftGain !== undefined ? { shiftGain: settings.shiftGain } : {}) })
   // Two optimizers over disjoint parameters: the residual output layers at lr × headLrScale (they start at zero and
   // see near-zero gradients over static background, where Adam's normalized step at full lr is pure jitter that
   // outweighs what they learn), everything else at lr. Each step runs both: one Adam step per parameter.
@@ -622,11 +627,12 @@ export async function createLearner(opts: {
   const disposeLast = (l: Last) => {
     for (const x of [l.inputs.periphery, l.inputs.fovea, l.inputs.proprio, l.targetTensors.periphery, l.targetTensors.fovea]) x.dispose()
     l.targetTensors.surround?.dispose()
+    l.targetTensors.under?.dispose()
   }
   const scalar = async (x: Tensor) => (await x.read())[0]!
   const hTensor = (d: Float32Array) => t(d, [1, widths.hidden])
   const targetTensors = (y: Targets): TargetTensors => ({
-    periphery: t(y.periphery, [1, PRED_P]), fovea: t(y.fovea, [1, PRED_F]), ...(y.surround ? { surround: t(y.surround, [1, SURROUND_LEN]) } : {}),
+    periphery: t(y.periphery, [1, PRED_P]), fovea: t(y.fovea, [1, PRED_F]), ...(y.surround ? { surround: t(y.surround, [1, SURROUND_LEN]) } : {}), ...(y.under ? { under: t(y.under, [1, PRED_F]) } : {}),
   })
   /** Every update outcome goes through here (online and replayed). */
   const countUpdate = (applied: boolean) => {
@@ -683,7 +689,7 @@ export async function createLearner(opts: {
       hData = saved.h
       if (saved.last) {
         const { obs, action } = saved.last
-        const y = targetsFromObs(obs, surroundOn)
+        const y = targetsFromObs(obs, baseParts)
         hIn = hTensor(saved.last.hIn)
         hInData = saved.last.hIn
         last = { obs, inputs: upload(obsToInputs(obs)), action, targets: y, targetTensors: targetTensors(y) }
@@ -748,7 +754,7 @@ export async function createLearner(opts: {
         }
       },
       targetsOf: (y: Targets): TargetTensors => ({
-        periphery: T(y.periphery, [1, PRED_P]), fovea: T(y.fovea, [1, PRED_F]), ...(y.surround ? { surround: T(y.surround, [1, SURROUND_LEN]) } : {}),
+        periphery: T(y.periphery, [1, PRED_P]), fovea: T(y.fovea, [1, PRED_F]), ...(y.surround ? { surround: T(y.surround, [1, SURROUND_LEN]) } : {}), ...(y.under ? { under: T(y.under, [1, PRED_F]) } : {}),
       }),
     }
   }
@@ -781,13 +787,13 @@ export async function createLearner(opts: {
     const free = () => { for (const x of made.splice(0)) x.dispose() }
     const T = (d: Float32Array, shape: number[]) => { const x = t(d, shape); made.push(x); return x }
     try {
-      const ins = obsToInputs(tr.obs), b = targetsFromObs(tr.obs, surroundOn), n = targetsFromObs(tr.next)
+      const ins = obsToInputs(tr.obs), b = targetsFromObs(tr.obs, baseParts), n = targetsFromObs(tr.next)
       const inputs: InputTensors = {
         periphery: T(ins.periphery, [PERIPHERY.channels, PERIPHERY.height, PERIPHERY.width]),
         fovea: T(ins.fovea, [FOVEA.channels, FOVEA.height, FOVEA.width]),
         proprio: T(ins.proprio, [1, 3]),
       }
-      const base: TargetTensors = { periphery: T(b.periphery, [1, PRED_P]), fovea: T(b.fovea, [1, PRED_F]), ...(b.surround ? { surround: T(b.surround, [1, SURROUND_LEN]) } : {}) }
+      const base: TargetTensors = { periphery: T(b.periphery, [1, PRED_P]), fovea: T(b.fovea, [1, PRED_F]), ...(b.surround ? { surround: T(b.surround, [1, SURROUND_LEN]) } : {}), ...(b.under ? { under: T(b.under, [1, PRED_F]) } : {}) }
       const y = { periphery: T(n.periphery, [1, PRED_P]), fovea: T(n.fovea, [1, PRED_F]) }
       const hT = T(tr.hIn, [1, widths.hidden])
       const aT = T(actionOneHot(tr.action), [1, ACTION_DIM])
@@ -838,10 +844,10 @@ export async function createLearner(opts: {
     try {
       let hh = keep(model.zeroState())
       let total: Tensor | null = null
-      let base = targetsOf(targetsFromObs(heldOut.obs[0]!, surroundOn))
+      let base = targetsOf(targetsFromObs(heldOut.obs[0]!, baseParts))
       for (let i = 0; i < n; i++) {
         const inputs = inputsOf(heldOut.obs[i]!)
-        const y = targetsOf(targetsFromObs(heldOut.obs[i + 1]!, surroundOn))
+        const y = targetsOf(targetsFromObs(heldOut.obs[i + 1]!, baseParts))
         const aT = T(actionOneHot(heldOut.actions[i]!), [1, ACTION_DIM])
         const h0 = hh
         const hNext = keep(noGrad(() => composite(() => model.core(inputs, h0))))
@@ -853,7 +859,7 @@ export async function createLearner(opts: {
         total = prev ? keep(noGrad(() => composite(() => add(prev, li)))) : li
         if (prev) drop(prev, li) // li is held until it is merged into the running total
         // This step's constants are done with, except y: it is the next transition's base.
-        drop(b.periphery, b.fovea, b.surround ?? null, inputs.periphery, inputs.fovea, inputs.proprio, aT)
+        drop(b.periphery, b.fovea, b.surround ?? null, b.under ?? null, inputs.periphery, inputs.fovea, inputs.proprio, aT)
         base = y
       }
       const loss = (await scalar(total!)) / n
@@ -878,10 +884,10 @@ export async function createLearner(opts: {
     try {
       let hh = keep(model.zeroState())
       let all: Tensor | null = null
-      let base = targetsOf(targetsFromObs(set.obs[0]!, surroundOn))
+      let base = targetsOf(targetsFromObs(set.obs[0]!, baseParts))
       for (let i = 0; i < n; i++) {
         const inputs = inputsOf(set.obs[i]!)
-        const y = targetsOf(targetsFromObs(set.obs[i + 1]!, surroundOn))
+        const y = targetsOf(targetsFromObs(set.obs[i + 1]!, baseParts))
         const aT = T(actionOneHot(set.actions[i]!), [1, ACTION_DIM])
         const atP = new Float32Array(2 * n)
         atP[2 * i] = 1
@@ -901,7 +907,7 @@ export async function createLearner(opts: {
         const prev: Tensor | null = all
         all = prev ? keep(noGrad(() => composite(() => add(prev, li)))) : li
         if (prev) drop(prev, li)
-        drop(b.periphery, b.fovea, b.surround ?? null, inputs.periphery, inputs.fovea, inputs.proprio, aT, colP, colF)
+        drop(b.periphery, b.fovea, b.surround ?? null, b.under ?? null, inputs.periphery, inputs.fovea, inputs.proprio, aT, colP, colF)
         base = y
       }
       const both = await all!.read()
@@ -1003,7 +1009,7 @@ export async function createLearner(opts: {
   async function learnAndAct(o: Observation): Promise<Action> {
     const flops0 = backend.stats.flops
     const obs = copyObs(o)
-    const y = targetsFromObs(obs, surroundOn) // validates the frames (RangeError) before any state changes
+    const y = targetsFromObs(obs, baseParts) // validates the frames (RangeError) before any state changes
     /**
      * This step's own tensors (inputs, yT, aT, after, hNext, headsT). If the step throws part-way they are all freed (the
      * graphs and the advantage are freed where they are made), and h, hIn and last are left as they were.
@@ -1102,6 +1108,7 @@ export async function createLearner(opts: {
       tr.drop(aT, after, headsT)
       tr.release(inputs.periphery, inputs.fovea, inputs.proprio, yT.periphery, yT.fovea, hNext)
       if (yT.surround) tr.release(yT.surround)
+      if (yT.under) tr.release(yT.under)
       if (last) disposeLast(last)
       hIn?.dispose()
       hIn = h
@@ -1154,7 +1161,7 @@ export async function createLearner(opts: {
 
     async function frozenStep(ob: Observation): Promise<Action> {
       if (failed) throw new Error("learner: this frozen run failed part-way (dispose it)")
-      const y = targetsFromObs(ob, surroundOn) // validates the frames (RangeError) before anything is allocated
+      const y = targetsFromObs(ob, baseParts) // validates the frames (RangeError) before anything is allocated
       const flops0 = backend.stats.flops
       stepping = true
       try {
@@ -1181,7 +1188,7 @@ export async function createLearner(opts: {
           baseSum += b[0]!
           transitions++
         }
-        tr.drop(inputs.periphery, inputs.fovea, inputs.proprio, h0, headsT, aT, lossT, baseT, prev?.base?.periphery ?? null, prev?.base?.fovea ?? null, prev?.base?.surround ?? null)
+        tr.drop(inputs.periphery, inputs.fovea, inputs.proprio, h0, headsT, aT, lossT, baseT, prev?.base?.periphery ?? null, prev?.base?.fovea ?? null, prev?.base?.surround ?? null, prev?.base?.under ?? null)
         hh = hNext
         prev = { action, base: yT }
         return action

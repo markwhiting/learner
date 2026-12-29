@@ -1,5 +1,5 @@
 import { FOVEA, PERIPHERY, PRED_FOVEA, PRED_PERIPHERY } from "@blanktab/interface"
-import { add, conv2d, createRng, gruCell, leakyRelu, linear, relu, reshape, tanh, tensor, zeros } from "@blanktab/tensor"
+import { add, conv2d, createRng, gatherRows, gruCell, leakyRelu, linear, relu, reshape, sigmoid, tanh, tensor, zeros } from "@blanktab/tensor"
 import type { Backend, GruParams, Tensor } from "@blanktab/tensor"
 import { ACTION_DIM } from "./encode"
 import { SHIFT_TAPS, createFoveaShift } from "./shift"
@@ -12,15 +12,24 @@ export const GPU_WIDTHS: Widths = { conv1: 16, conv2: 32, enc: 128, hidden: 256 
 /** CPU fallback: half width. */
 export const CPU_WIDTHS: Widths = { conv1: 8, conv2: 16, enc: 64, hidden: 128 }
 /**
- * Optional mechanisms of the predictor (Plan 06a1). Each is off unless asked for; a model with none of them is exactly
- * the model from before. Neither adds a parameter, so the parameter list (the checkpoint format) is the same with them.
+ * Optional mechanisms of the predictor (Plans 06a1, 06b3). Each is off unless asked for; a model with none of them is
+ * exactly the model from before. Only staysPut adds a parameter, so only with it does the parameter list (the
+ * checkpoint format) differ; a life's settings say which it has.
  */
 export interface ModelOptions {
   /** The fovea shift draws on the fovea's surround: predict's base must carry `surround`. */
   foveaSurround?: boolean
   /** The gain on the fovea shift's learned kernel logits; absent or 1: none (createFoveaShift). */
   shiftGain?: number
+  /**
+   * A learned mask over the close-up for what stays put when the view shifts, such as the cursor's arrow (Plan 06b3;
+   * ShiftContext.stays). Needs foveaSurround; predict's base must also carry `under`. It adds one parameter, the
+   * mask's logits [PRED_FOVEA cells, 1], just before the output layers.
+   */
+  staysPut?: boolean
 }
+/** Every mask logit starts here: sigmoid(-4) = 0.018, so nothing stays put until it is learned. */
+export const STAYS_PUT_LOGIT = -4
 
 /**
  * Indices in Model.params of the first layer's filters (spec §5.1, the harness's meta.filters): periphery conv1 w
@@ -36,7 +45,8 @@ export const FIRST_LAYER_PARAMS: readonly number[] = Object.freeze([0, 1, 6, 7])
 export interface Model {
   /**
    * Every trainable tensor, in creation order. This order is the checkpoint format: a saved state is
-   * these tensors' data in this order, so never reorder, insert or remove parameters without a format bump.
+   * these tensors' data in this order, so never reorder, insert or remove parameters without a format bump (or a
+   * setting, saved with the state, that says so: ModelOptions.staysPut).
    */
   readonly params: readonly Tensor[]
   /** The predictor's zero-initialised residual output layers (headP w/b, headF w/b): the last four of `params`. */
@@ -62,9 +72,9 @@ export interface Model {
    * translation of its base: + g(a)·(shift(base; kx(a) ⊗ ky(a)) − base), see ./shift.ts. The output layers and the gate
    * g start at zero, so a fresh model predicts exactly copy-last (no change) and learns only the change.
    * With options.foveaSurround, `base.surround` [1, SURROUND] (the fovea's surround, encode.ts) is required and the
-   * translation draws on it.
+   * translation draws on it. With options.staysPut, so is `base.under` [1,768] (encode.ts foveaUnder).
    */
-  predict(h: Tensor, action: Tensor, base: { periphery: Tensor; fovea: Tensor; surround?: Tensor }): { periphery: Tensor; fovea: Tensor }
+  predict(h: Tensor, action: Tensor, base: { periphery: Tensor; fovea: Tensor; surround?: Tensor; under?: Tensor }): { periphery: Tensor; fovea: Tensor }
   /** [1,hidden] zeros, caller-owned. */
   zeroState(): Tensor
   /** Frees every parameter (and any gradient on it). The model must not be used afterwards. */
@@ -75,6 +85,9 @@ const PROPRIO = 3
 const outDim = (n: number, k: number, s: number, p: number) => Math.floor((n + 2 * p - k) / s) + 1
 const PRED_P = PRED_PERIPHERY.width * PRED_PERIPHERY.height * PRED_PERIPHERY.channels
 const PRED_F = PRED_FOVEA.width * PRED_FOVEA.height * PRED_FOVEA.channels
+const F_CELLS = PRED_FOVEA.width * PRED_FOVEA.height
+/** gather one value per close-up cell -> HWC: each channel of a cell takes the cell's value. */
+const CELL_OF = Int32Array.from({ length: PRED_F }, (_, i) => Math.floor(i / PRED_FOVEA.channels))
 
 /**
  * Builds the model with every weight drawn from `seed`, or, given `initial` (a checkpoint's parameter values in
@@ -98,6 +111,7 @@ export function createModel(backend: Backend, seed: number, widths: Widths, init
 
 function buildModel(backend: Backend, seed: number, widths: Widths, initial: readonly Float32Array[] | undefined, params: Tensor[], options: ModelOptions): Model {
   const { conv1, conv2, enc, hidden } = widths
+  if (options.staysPut && !options.foveaSurround) throw new RangeError("createModel: staysPut needs foveaSurround")
   const rng = createRng(seed)
   /** The saved values for the next parameter (a copy is uploaded), or null when drawing fresh weights. */
   const saved = (shape: number[]): Float32Array | null => {
@@ -150,6 +164,12 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   const shiftGate = p0([ACTION_DIM, 1])
   const predH = dense(hidden, enc)
   const predA = dense(ACTION_DIM, enc)
+  // The stays-put mask's logits (optional): a constant start, nothing drawn from the rng.
+  let staysPut: Tensor | null = null
+  if (options.staysPut) {
+    staysPut = tensor(saved([F_CELLS, 1]) ?? new Float32Array(F_CELLS).fill(STAYS_PUT_LOGIT), [F_CELLS, 1], { requiresGrad: true, backend })
+    params.push(staysPut)
+  }
   // Residual output layers, zero-initialised (weights and biases): the predictor starts at copy-last.
   const headP = { w: p0([enc, PRED_P]), b: p0([PRED_P]) }
   const headF = { w: p0([enc, PRED_F]), b: p0([PRED_F]) }
@@ -186,7 +206,9 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
       const z = leakyRelu(add(linear(h, predH.w, predH.b), linear(action, predA.w, predA.b)))
       if (options.foveaSurround && !base.surround) throw new Error("model: predict needs base.surround (options.foveaSurround)")
       // Without the option the shift gets no context: its term is then exactly the one from before Plan 06a1.
-      const ctx = options.foveaSurround ? { surround: base.surround! } : undefined
+      if (staysPut && !base.under) throw new Error("model: predict needs base.under (options.staysPut)")
+      const stays = staysPut ? { mask: reshape(gatherRows(sigmoid(staysPut), CELL_OF), [1, PRED_F]), under: base.under! } : undefined
+      const ctx = options.foveaSurround ? { surround: base.surround!, ...(stays ? { stays } : {}) } : undefined
       return {
         periphery: add(base.periphery, tanh(linear(z, headP.w, headP.b))),
         fovea: add(add(base.fovea, shift.term(action, base.fovea, shiftParams, ctx)), tanh(linear(z, headF.w, headF.b))),

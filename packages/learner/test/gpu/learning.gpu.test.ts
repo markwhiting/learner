@@ -63,11 +63,11 @@ describe("the learner on WebGPU", () => {
     expect(onGpu.stats.evalCU).toBeGreaterThan(0)
   })
 
-  it(`with the optional predictor mechanisms (Plan 06a1: the surround and a shift gain) it still learns like the CPU learner: ${STEPS} steps, predLoss within 2%, nothing leaks`, async () => {
+  it(`with the optional predictor mechanisms (Plans 06a1, 06b3: the surround, a shift gain, the stays-put mask) it still learns like the CPU learner: ${STEPS} steps, predLoss within 2%, nothing leaks`, async () => {
     const gpu = await createWebGpuBackend({ powerPreference: "high-performance" })
     if (!gpu) throw new Error("WebGPU backend unavailable")
     if (!allowSoftware && isSoftwareAdapter(gpu.adapterInfo)) throw new Error(`software adapter ${JSON.stringify(gpu.adapterInfo)}`)
-    const all = { foveaSurround: 1, shiftGain: 16 }
+    const all = { foveaSurround: 1, shiftGain: 16, staysPut: 1 }
     // Started beside the screen's corner, so the close-up's padding and surround are in play from the first steps.
     const start = { x: 12, y: 12 }
     const before = gpu.stats.liveBuffers

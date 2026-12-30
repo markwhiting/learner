@@ -1,5 +1,5 @@
 import { FOVEA, PERIPHERY, PRED_FOVEA, PRED_PERIPHERY } from "@blanktab/interface"
-import { add, conv2d, createRng, gatherRows, gruCell, leakyRelu, linear, relu, reshape, sigmoid, tanh, tensor, zeros } from "@blanktab/tensor"
+import { add, composite, conv2d, createRng, gatherRows, gruCell, layerNorm, leakyRelu, linear, matmul, mul, relu, reshape, sigmoid, sub, tanh, tensor, zeros } from "@blanktab/tensor"
 import type { Backend, GruParams, Tensor } from "@blanktab/tensor"
 import { ACTION_DIM } from "./encode"
 import { SHIFT_TAPS, createFoveaShift } from "./shift"
@@ -156,6 +156,20 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
   const g = (i: number, o: number) => ({ w: p([i, o], o), u: p([o, o], o), b: p([o], o) })
   const [gz, gr, gh] = [g(enc, hidden), g(enc, hidden), g(enc, hidden)]
   const gru: GruParams = { wz: gz.w, uz: gz.u, bz: gz.b, wr: gr.w, ur: gr.u, br: gr.b, wh: gh.w, uh: gh.u, bh: gh.b }
+  // EXPERIMENT (diag/06b4-memory-norm, Plan 06b4): X_NORM=input layer-normalises what enters the GRU; X_NORM=gates instead
+  // normalises, before its bias, the sum inside each of the GRU's three nonlinearities. No learned gain or shift.
+  const NORM = typeof process !== "undefined" ? process.env.X_NORM ?? "" : ""
+  if (!["", "input", "gates"].includes(NORM)) throw new RangeError(`X_NORM: ${NORM}`)
+  const width = NORM === "input" ? enc : hidden
+  const ones = NORM ? tensor(new Float32Array(width).fill(1), [1, width], { backend }) : null
+  const nought = NORM ? tensor(new Float32Array(width), [1, width], { backend }) : null
+  const norm = (x: Tensor) => layerNorm(x, ones!, nought!)
+  const normedGru = (x: Tensor, h: Tensor) => composite(() => {
+    const z = sigmoid(add(norm(add(matmul(x, gru.wz), matmul(h, gru.uz))), gru.bz))
+    const r = sigmoid(add(norm(add(matmul(x, gru.wr), matmul(h, gru.ur))), gru.br))
+    const cand = tanh(add(norm(add(matmul(x, gru.wh), matmul(mul(r, h), gru.uh))), gru.bh))
+    return add(h, mul(z, sub(cand, h)))
+  })
   const headPolicy = dense(hidden, ACTION_DIM)
   const headValue = dense(hidden, 1)
   // The fovea-shift prior (./shift.ts): action -> kernel logits per axis and gate, all zero-initialised.
@@ -193,7 +207,8 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
       const ef2 = relu(conv2d(ef1, fc2.w, fc2.b, { kh: 3, kw: 3, stride: 2, pad: 1 }))
       const ef = linear(reshape(ef2, [1, -1]), fLin.w, fLin.b)
       const coreIn = add(add(ep, ef), linear(inp.proprio, proprioLin.w, proprioLin.b))
-      return gruCell(coreIn, h, gru)
+      if (NORM === "gates") return normedGru(coreIn, h)
+      return gruCell(NORM === "input" ? norm(coreIn) : coreIn, h, gru)
     },
 
     heads(h) {
@@ -221,6 +236,8 @@ function buildModel(backend: Backend, seed: number, widths: Widths, initial: rea
 
     dispose() {
       shift.dispose()
+      ones?.dispose()
+      nought?.dispose()
       for (const t of params) {
         t.grad?.dispose()
         t.grad = null

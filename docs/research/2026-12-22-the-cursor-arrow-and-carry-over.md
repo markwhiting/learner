@@ -11,7 +11,7 @@ Scores are prediction error on the fresh-world test v1 (0030) as a share of "not
 2. **The close-up's output head repairs that, and the repair is most of the score.** It does so with a pattern that is nearly fixed per action and barely looks at the screen.
 3. **In the lives that carry over badly, that fixed pattern is larger and is wrong for fresh worlds.** Switching the head off makes one such life better.
 4. **A learned mask for "what stays put when the view shifts" removes the need for the repair.** Every one of 16 lives learned it, in the shape of the arrow, and the shift rule alone then scores 0.32–0.34 on moves instead of 1.14–1.21.
-5. **With the mask no life of 16 failed, against 3 of 16 without.** Healthy lives score the same with and without it. One masked life still drifted to 0.83 on the random part.
+5. **With the mask no life of 16 failed, against 3 of 16 without.** Healthy lives score the same with and without it. One masked life still drifted to 0.83 on the random part. **This did not repeat: 4 of 16 failed in the next batch (see the correction of 2027-01-01).**
 6. **The wide view's head contributes nothing.** Switching it off never worsens the score.
 
 ## 1. Taking a failed life apart
@@ -83,3 +83,15 @@ Plan 06b2's failing no-reward life (seed 4) and a healthy one (seed 1) were re-r
 - **Late drift is about as common with the mask; it is smaller.** The mask limits the damage and does not remove the cause. "Traced to the cursor arrow" describes where the damage shows, not why a life starts to drift.
 - Landed seeds 1–4 were scored only twice, so they are left out of this table.
 - The 0.75 line on the random part (§3) and the 0.05 line here were chosen after seeing the scores. Only the 0.5 line on the probe part was set beforehand.
+
+## Correction, 2027-01-01: the mask does not prevent the failure
+
+Sixteen whole lives with the mask as built into the learner (`staysPut`; seeds 1–16, otherwise the same runs) finished on 2026-12-30.
+
+| At 100,000 steps | Without the mask | Mask as measured here | Mask as built |
+|---|---|---|---|
+| probe part above 0.5 (carried over badly) | 3 of 16 | 0 of 16 | **4 of 16** (seeds 3, 9, 11, 14) |
+
+- **There is no longer evidence that the mask prevents the failure.** 0 against 4 of 16 happens by chance about one time in ten, and the built formula differs slightly (0038), so either could explain the gap. The mask as built fails about as often as no mask.
+- **§1 and §2 still hold as descriptions:** the close-up head is where the damage shows.
+- **The likely cause lies deeper, in the recurrent state.** In the failed lives its units have mostly stopped varying with the screen. In both groups checked, the failures are exactly the lives with the fewest varying units (of 128): 0, 0, 2 and 49 with the mask as built against 59 or more in the rest; 41, 43 and 58 without the mask against 90 or more (13 lives checked). This is an association; a test of the cause is running and will be reported as Plan 06b4. Diagnostics: branch `diag/06b4-late-drift`, `tools/probe/06b4/trunk-alive.ts`.

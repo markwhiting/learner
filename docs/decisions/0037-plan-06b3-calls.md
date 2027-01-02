@@ -33,3 +33,7 @@
 ## Correction, 2026-12-29 (before any confirmation)
 
 Call 1 overstates. Late drift is about as common with the mask (6 of 16 lives) as without (4 of 12), but smaller (0.05–0.14 against 0.11–0.51). The arrow's repair is where the damage shows; why a life starts to drift is not known. The proposal in call 2 stands as a limit on the damage, not a cure. See the note's correction section.
+
+## Correction, 2027-01-01
+
+Call 3's count did not repeat. With the mask as built (0038), 4 of 16 lives failed, about the rate without it (3 of 16). The mask is not shown to prevent or limit the failure. `staysPut` stays an optional setting, off by default. The likely cause is a recurrent state that stops varying with the screen, under test as Plan 06b4. See the note's second correction.
